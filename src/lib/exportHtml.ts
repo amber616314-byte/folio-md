@@ -178,7 +178,7 @@ export async function buildStandaloneHtml(
 
   // Strip interactive copy/zoom/width/pin controls for clean publication export
   workingRoot
-    .querySelectorAll('.code-copy-btn, .mermaid-zoom-btn, .table-width-btn, .excerpt-pin-btn')
+    .querySelectorAll('.code-copy-btn, .mermaid-zoom-btn, .table-width-btn, .excerpt-pin-btn, .table-actions')
     .forEach((el) => el.remove());
 
   // Strip find highlights if any
@@ -385,7 +385,7 @@ export async function buildPngExportHtml(
   await ensureMermaidRendered(workingRoot, exportTheme);
 
   workingRoot
-    .querySelectorAll('.code-copy-btn, .mermaid-zoom-btn, .table-width-btn, .excerpt-pin-btn')
+    .querySelectorAll('.code-copy-btn, .mermaid-zoom-btn, .table-width-btn, .excerpt-pin-btn, .table-actions')
     .forEach((el) => el.remove());
 
   workingRoot.querySelectorAll('mark.folio-find-hit').forEach((mark) => {

@@ -65,12 +65,17 @@ interface CommandPaletteProps {
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
 }
 
-function flattenFiles(nodes: FileTreeNode[], out: Array<{ name: string; path: string }> = []) {
+function flattenFiles(
+  nodes: FileTreeNode[],
+  out: Array<{ name: string; path: string }> = [],
+  limit = 3000
+) {
   for (const node of nodes) {
+    if (out.length >= limit) break;
     if (node.type === 'file') {
       out.push({ name: node.name, path: node.path });
     } else if (node.children) {
-      flattenFiles(node.children, out);
+      flattenFiles(node.children, out, limit);
     }
   }
   return out;
@@ -120,6 +125,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }, [open]);
 
   const allItems = useMemo<PaletteItem[]>(() => {
+    if (!open) return [];
     const items: PaletteItem[] = [];
     const seenPaths = new Set<string>();
 
@@ -140,13 +146,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     // 2. Folder documents
     if (folderPath && folderTree.length > 0) {
       const folderFiles = flattenFiles(folderTree);
+      const folderPrefixRe = new RegExp(
+        `^${folderPath.replace(/\\/g, '/').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/?`,
+        'i'
+      );
       for (const f of folderFiles) {
         const key = normalizeKey(f.path);
         if (seenPaths.has(key)) continue;
         seenPaths.add(key);
-        const rel = f.path
-          .replace(/\\/g, '/')
-          .replace(new RegExp(`^${folderPath.replace(/\\/g, '/').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/?`, 'i'), '');
+        const rel = f.path.replace(/\\/g, '/').replace(folderPrefixRe, '');
         items.push({
           id: `file:${key}`,
           group: msg.palette.groupFolderDocs,
@@ -325,6 +333,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     return items;
   }, [
+    open,
     tabs,
     activeTabId,
     folderPath,

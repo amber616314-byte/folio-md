@@ -246,12 +246,19 @@
   font-family: var(--font-mono);
 }
 
+.tree-virtual-list {
+  position: relative;
+  width: 100%;
+}
+
 .tree-row {
   display: flex;
   align-items: center;
   gap: 7px;
   width: 100%;
-  padding: 5.5px 8px;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 8px;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -261,6 +268,12 @@
   font-weight: 420;
   cursor: pointer;
   text-align: left;
+}
+
+.tree-row-loading {
+  opacity: 0.62;
+  cursor: default;
+  font-size: 12px;
 }
 
 .tree-row:hover {

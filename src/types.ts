@@ -205,6 +205,7 @@ export interface FileTreeNode {
   path: string;
   type: 'folder' | 'file';
   ext?: string;
+  loaded?: boolean;
   children?: FileTreeNode[];
 }
 
@@ -343,12 +344,20 @@ export interface FolioAPI {
     folderPath: string;
     name: string;
     tree: FileTreeNode[];
+    isLargeWorkspace?: boolean;
   } | null>;
   readFolderTree: (folderPath: string) => Promise<{
     ok: boolean;
     folderPath?: string;
     name?: string;
     tree?: FileTreeNode[];
+    isLargeWorkspace?: boolean;
+    error?: string;
+  }>;
+  readFolderChildren?: (dirPath: string) => Promise<{
+    ok: boolean;
+    dirPath?: string;
+    children?: FileTreeNode[];
     error?: string;
   }>;
   searchFolderContent?: (folderPath: string, query: string) => Promise<FolderSearchResult>;
@@ -360,7 +369,7 @@ export interface FolioAPI {
   }>;
 
   watchFile: (filePath: string | null) => Promise<boolean>;
-  watchFolder: (folderPath: string | null) => Promise<boolean>;
+  watchFolder: (folderPath: string | null, options?: { isLargeWorkspace?: boolean }) => Promise<boolean>;
 
   exportPdf: (
     html: string,
@@ -441,7 +450,12 @@ export interface FolioAPI {
     }) => void
   ) => () => void;
   onFolderChanged: (
-    cb: (payload: { folderPath: string; tree: FileTreeNode[] }) => void
+    cb: (payload: {
+      folderPath: string;
+      tree: FileTreeNode[];
+      isLargeWorkspace?: boolean;
+      shallow?: boolean;
+    }) => void
   ) => () => void;
   onOpenPathFromOS: (cb: (targetPath: string) => void) => () => void;
   onRequestClose?: (cb: () => void) => () => void;

@@ -121,7 +121,9 @@ export interface Messages {
     files: string;
     outline: string;
     newFileInFolder: string;
+    collapseAllFolders: string;
     switchFolder: string;
+    loadingFolder: string;
     newFilePlaceholder: string;
     filterPlaceholder: string;
     contentSearchPlaceholder: string;
@@ -432,7 +434,9 @@ const ZH_CN: Messages = {
     files: '目录',
     outline: '大纲',
     newFileInFolder: '在当前目录新建文档',
+    collapseAllFolders: '全部折叠目录',
     switchFolder: '切换目录',
+    loadingFolder: '正在读取…',
     newFilePlaceholder: '文件名，例如 notes.md',
     filterPlaceholder: '筛选文件名…',
     contentSearchPlaceholder: '搜索目录内全文内容…',
@@ -758,7 +762,9 @@ const EN: Messages = {
     files: 'Files',
     outline: 'Outline',
     newFileInFolder: 'New file in folder',
+    collapseAllFolders: 'Collapse all folders',
     switchFolder: 'Switch folder',
+    loadingFolder: 'Loading…',
     newFilePlaceholder: 'File name, e.g. notes.md',
     filterPlaceholder: 'Filter files…',
     contentSearchPlaceholder: 'Search full text in folder…',

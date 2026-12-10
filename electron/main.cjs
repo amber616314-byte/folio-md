@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const { checkForUpdate, downloadUpdateAsset } = require('./updates.cjs');
 const { searchFolderContent } = require('./folderSearch.cjs');
+const { readFolderLevel, readInitialFolderTree } = require('./folderTree.cjs');
 const { isAllowedExportUrl, hardenExportHtmlForWindow } = require('./exportSecurity.cjs');
 const { saveImageAsset } = require('./imageStore.cjs');
 const {
@@ -60,6 +61,7 @@ let fileWatcher = null;
 let watchedFilePath = null;
 let folderWatcher = null;
 let watchedFolderPath = null;
+let watchedFolderIsLarge = false;
 let selfWriteGuard = new Map(); // filePath -> timestamp
 let pendingInitialPath = extractPathFromArgv(process.argv);
 let currentLanguage = 'en';
@@ -482,58 +484,19 @@ function extractPathFromArgv(argv) {
   return null;
 }
 
-const ZH_COLLATOR = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+async function buildFolderTree(dirPath) {
+  const { tree } = await readInitialFolderTree(dirPath, {
+    ignoredDirs: IGNORED_DIRS,
+    mdExtensions: MD_EXTENSIONS,
+  });
+  return tree;
+}
 
-async function buildFolderTree(dirPath, depth = 0, maxDepth = 16) {
-  if (depth > maxDepth) return [];
-  let entries;
-  try {
-    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
-  const folderEntries = [];
-  const files = [];
-
-  for (const entry of entries) {
-    if (entry.name.startsWith('.') && entry.isDirectory()) continue;
-    if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
-
-    const fullPath = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      folderEntries.push({ name: entry.name, fullPath });
-    } else if (entry.isFile()) {
-      const ext = path.extname(entry.name).toLowerCase();
-      if (MD_EXTENSIONS.has(ext)) {
-        files.push({
-          name: entry.name,
-          path: fullPath,
-          type: 'file',
-          ext,
-        });
-      }
-    }
-  }
-
-  const resolvedFolders = await Promise.all(
-    folderEntries.map(async ({ name, fullPath }) => {
-      const children = await buildFolderTree(fullPath, depth + 1, maxDepth);
-      if (children.length === 0) return null;
-      return {
-        name,
-        path: fullPath,
-        type: 'folder',
-        children,
-      };
-    })
-  );
-
-  const folders = resolvedFolders.filter(Boolean);
-  folders.sort((a, b) => ZH_COLLATOR.compare(a.name, b.name));
-  files.sort((a, b) => ZH_COLLATOR.compare(a.name, b.name));
-
-  return [...folders, ...files];
+async function readFolderTreeWithMeta(dirPath) {
+  return readInitialFolderTree(dirPath, {
+    ignoredDirs: IGNORED_DIRS,
+    mdExtensions: MD_EXTENSIONS,
+  });
 }
 
 function stopFileWatcher() {
@@ -1372,22 +1335,41 @@ ipcMain.handle('folder:open-dialog', async () => {
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   const folderPath = result.filePaths[0];
+  const { tree, isLargeWorkspace } = await readFolderTreeWithMeta(folderPath);
   return {
     folderPath,
     name: path.basename(folderPath),
-    tree: await buildFolderTree(folderPath),
+    tree,
+    isLargeWorkspace,
   };
 });
 
 ipcMain.handle('folder:read-tree', async (_event, folderPath) => {
   try {
     if (!fs.existsSync(folderPath)) return { ok: false, error: getMainStrings().folderNotFound };
+    const { tree, isLargeWorkspace } = await readFolderTreeWithMeta(folderPath);
     return {
       ok: true,
       folderPath,
       name: path.basename(folderPath),
-      tree: await buildFolderTree(folderPath),
+      tree,
+      isLargeWorkspace,
     };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('folder:read-children', async (_event, dirPath) => {
+  try {
+    if (!dirPath || !fs.existsSync(dirPath)) {
+      return { ok: false, error: getMainStrings().folderNotFound };
+    }
+    const children = await readFolderLevel(dirPath, {
+      ignoredDirs: IGNORED_DIRS,
+      mdExtensions: MD_EXTENSIONS,
+    });
+    return { ok: true, dirPath, children };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -1447,25 +1429,56 @@ ipcMain.handle('watch:file', async (_event, filePath) => {
   }
 });
 
-ipcMain.handle('watch:folder', async (_event, folderPath) => {
-  if (watchedFolderPath === folderPath && folderWatcher) return true;
+ipcMain.handle('watch:folder', async (_event, folderPath, options) => {
+  const isLarge = Boolean(options && options.isLargeWorkspace);
+  if (watchedFolderPath === folderPath && watchedFolderIsLarge === isLarge && folderWatcher) return true;
   stopFolderWatcher();
   if (!folderPath || !fs.existsSync(folderPath)) return false;
 
   watchedFolderPath = folderPath;
+  watchedFolderIsLarge = isLarge;
   let timer = null;
+  let refreshing = false;
+  let pendingRefresh = false;
+
+  const runRefresh = async () => {
+    if (refreshing) {
+      pendingRefresh = true;
+      return;
+    }
+    refreshing = true;
+    try {
+      const payload = isLarge
+        ? {
+            tree: await readFolderLevel(folderPath, {
+              ignoredDirs: IGNORED_DIRS,
+              mdExtensions: MD_EXTENSIONS,
+            }),
+            isLargeWorkspace: true,
+            shallow: true,
+          }
+        : await readFolderTreeWithMeta(folderPath);
+      if (mainWindow && !mainWindow.isDestroyed() && watchedFolderPath === folderPath) {
+        mainWindow.webContents.send('folder:changed', {
+          folderPath,
+          tree: payload.tree,
+          isLargeWorkspace: Boolean(payload.isLargeWorkspace),
+          shallow: Boolean(payload.shallow),
+        });
+      }
+    } finally {
+      refreshing = false;
+      if (pendingRefresh && watchedFolderPath === folderPath) {
+        pendingRefresh = false;
+        timer = setTimeout(runRefresh, isLarge ? 1200 : 450);
+      }
+    }
+  };
+
   try {
-    folderWatcher = fs.watch(folderPath, { recursive: true }, () => {
+    folderWatcher = fs.watch(folderPath, { recursive: !isLarge }, () => {
       if (timer) clearTimeout(timer);
-      timer = setTimeout(async () => {
-        const tree = await buildFolderTree(folderPath);
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('folder:changed', {
-            folderPath,
-            tree,
-          });
-        }
-      }, 450);
+      timer = setTimeout(runRefresh, isLarge ? 1200 : 450);
     });
     return true;
   } catch {

@@ -48,6 +48,8 @@ async function searchFolderContent(
     maxMatchesPerFile = 8,
     maxTotalMatches = 120,
     maxFileBytes = 2 * 1024 * 1024,
+    maxVisitedDirs = 1500,
+    maxElapsedMs = 3000,
   } = {}
 ) {
   const trimmed = String(query || '').trim();
@@ -55,17 +57,26 @@ async function searchFolderContent(
     return { ok: true, query: trimmed, files: [], totalMatches: 0, truncated: false };
   }
 
+  const startedAt = Date.now();
   const lowerQuery = trimmed.toLowerCase();
   const files = [];
   let totalMatches = 0;
   let scannedFiles = 0;
+  let visitedDirs = 0;
   let truncated = false;
 
   async function walk(dirPath, depth) {
-    if (depth > 8 || totalMatches >= maxTotalMatches || scannedFiles >= maxFiles) {
+    if (
+      depth > 8 ||
+      totalMatches >= maxTotalMatches ||
+      scannedFiles >= maxFiles ||
+      visitedDirs >= maxVisitedDirs ||
+      Date.now() - startedAt > maxElapsedMs
+    ) {
       truncated = true;
       return;
     }
+    visitedDirs += 1;
 
     let entries;
     try {

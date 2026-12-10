@@ -431,11 +431,20 @@
   max-width: var(--reading-width) !important;
 }
 
-.md-body .table-width-btn {
+.md-body .table-actions {
   position: sticky;
-  left: calc(100% - 68px);
-  float: right;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  width: 100%;
   margin-bottom: 4px;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.md-body .table-width-btn {
   padding: 2px 8px;
   border-radius: 5px;
   border: 1px solid var(--border-subtle);
@@ -443,18 +452,25 @@
   color: var(--text-muted);
   font-family: var(--font-sans);
   font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   opacity: 0;
+  pointer-events: none;
   transition: opacity var(--transition-fast), color var(--transition-fast),
-    background var(--transition-fast);
+    background var(--transition-fast), border-color var(--transition-fast);
 }
 
 .md-body .table-width-btn[hidden] {
   display: none;
 }
 
-.md-body .table-scroll:hover .table-width-btn {
+.md-body .table-scroll:hover .table-width-btn,
+.md-body .table-scroll:focus-within .table-width-btn {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .md-body .table-width-btn:hover {
@@ -674,8 +690,12 @@
   transition: opacity var(--transition-fast), background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
 }
 
-.md-body .table-scroll.has-hscroll .excerpt-pin-float {
-  right: 78px;
+.md-body .table-actions .excerpt-pin-float {
+  position: static;
+  top: auto;
+  right: auto;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .md-body .katex-block:hover .excerpt-pin-float,

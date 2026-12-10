@@ -425,7 +425,7 @@ function createMarkdownEngine(): InstanceType<typeof MarkdownIt> {
     const token = tokens[idx];
     const lineAttr = Array.isArray(token.map) ? ` data-source-line="${token.map[0]}"` : '';
     const pinBtn = `<button type="button" class="excerpt-pin-btn excerpt-pin-float" data-pin-kind="table" title="${escapeHtml(msg.preview.pinToDesktopTitle)}">${escapeHtml(msg.preview.pinToDesktop)}</button>`;
-    return `<div class="table-scroll"${lineAttr}>${pinBtn}<table>`;
+    return `<div class="table-scroll"${lineAttr}><div class="table-actions">${pinBtn}</div><table>`;
   };
   md.renderer.rules.table_close = () => '</table></div>';
 

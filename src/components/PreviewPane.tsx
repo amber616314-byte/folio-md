@@ -25,6 +25,7 @@ interface PreviewPaneProps {
   fontStyle: FontStyle;
   customFontFamily: string;
   contentWidth: ContentWidth;
+  layoutKey?: string;
   findQuery: string;
   findIndex: number;
   scrollToHeadingRequest?: { id: string; token: number; instant?: boolean } | null;
@@ -73,7 +74,7 @@ function applyFindMarks(root: HTMLElement, query: string): HTMLElement[] {
       if (!parent) return NodeFilter.FILTER_REJECT;
       if (
         parent.closest(
-          'svg, math, style, script, .code-block-header, .mermaid-card-header, .katex-mathml, .table-width-btn, .excerpt-pin-btn'
+          'svg, math, style, script, .code-block-header, .mermaid-card-header, .katex-mathml, .table-actions, .table-width-btn, .excerpt-pin-btn'
         )
       ) {
         return NodeFilter.FILTER_REJECT;
@@ -232,7 +233,7 @@ function extractBlockExcerpt(
 ): PinExcerptPayload {
   const msg = getMessages(language);
   const clone = blockEl.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll('.excerpt-pin-btn, .mermaid-zoom-btn, .table-width-btn').forEach((el) => el.remove());
+  clone.querySelectorAll('.excerpt-pin-btn, .mermaid-zoom-btn, .table-width-btn, .table-actions').forEach((el) => el.remove());
 
   const lineAttr = blockEl.getAttribute('data-source-line');
   const parsedLine = lineAttr !== null ? Number(lineAttr) : NaN;
@@ -287,6 +288,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   fontStyle,
   customFontFamily,
   contentWidth,
+  layoutKey,
   findQuery,
   findIndex,
   scrollToHeadingRequest = null,
@@ -441,7 +443,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     clearManualTableOverrides(article);
   }, [contentWidth]);
 
-  // Re-evaluate table expansion only when typography or reading width settings actually change
+  // Re-evaluate table expansion when typography, reading width, or pane layout changes
   useEffect(() => {
     if (!didMountTypographyRef.current) {
       didMountTypographyRef.current = true;
@@ -450,14 +452,16 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     const article = articleRef.current;
     if (!article) return;
 
-    const rafId = requestAnimationFrame(() => {
-      evaluateAllTables(article, contentWidthRef.current, languageRef.current);
-    });
+    const timer = window.setTimeout(() => {
+      if (article.isConnected) {
+        evaluateAllTables(article, contentWidthRef.current, languageRef.current);
+      }
+    }, 0);
 
     return () => {
-      cancelAnimationFrame(rafId);
+      window.clearTimeout(timer);
     };
-  }, [fontSize, fontStyle, customFontFamily, contentWidth, language]);
+  }, [fontSize, fontStyle, customFontFamily, contentWidth, language, layoutKey]);
 
   // Re-evaluate once after initial web fonts finish loading, and whenever container width changes
   useEffect(() => {
@@ -481,16 +485,19 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
 
     const container = scrollContainerRef.current || article.parentElement || article;
     let lastWidth = container.clientWidth;
-    let rafId = 0;
+    let resizeTimer = 0;
 
     const triggerReevaluate = () => {
       const nextWidth = container.clientWidth;
       if (Math.abs(nextWidth - lastWidth) < 2) return;
       lastWidth = nextWidth;
-      if (rafId) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        evaluateAllTables(article, contentWidthRef.current, languageRef.current);
-      });
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = 0;
+        if (article.isConnected) {
+          evaluateAllTables(article, contentWidthRef.current, languageRef.current);
+        }
+      }, 0);
     };
 
     const observer = new ResizeObserver(triggerReevaluate);
@@ -501,7 +508,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     window.addEventListener('resize', triggerReevaluate);
     return () => {
       fontCancelled = true;
-      if (rafId) cancelAnimationFrame(rafId);
+      if (resizeTimer) window.clearTimeout(resizeTimer);
       observer.disconnect();
       window.removeEventListener('resize', triggerReevaluate);
     };
@@ -913,7 +920,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
 
     const wrapper = document.createElement('div');
     wrapper.appendChild(range.cloneContents());
-    wrapper.querySelectorAll('.excerpt-pin-btn, .mermaid-zoom-btn, .table-width-btn').forEach((el) => el.remove());
+    wrapper.querySelectorAll('.excerpt-pin-btn, .mermaid-zoom-btn, .table-width-btn, .table-actions').forEach((el) => el.remove());
 
     const htmlOut = wrapper.innerHTML.trim() || `<p>${plainText}</p>`;
     const firstLine = plainText.split(/\r?\n/)[0] || plainText;

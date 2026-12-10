@@ -21,13 +21,14 @@ contextBridge.exposeInMainWorld('folioAPI', {
   // Folder operations
   openFolderDialog: () => ipcRenderer.invoke('folder:open-dialog'),
   readFolderTree: (folderPath) => ipcRenderer.invoke('folder:read-tree', folderPath),
+  readFolderChildren: (dirPath) => ipcRenderer.invoke('folder:read-children', dirPath),
   searchFolderContent: (folderPath, query) =>
     ipcRenderer.invoke('folder:search-content', { folderPath, query }),
   statPath: (targetPath) => ipcRenderer.invoke('path:stat', targetPath),
 
   // Watchers
   watchFile: (filePath) => ipcRenderer.invoke('watch:file', filePath),
-  watchFolder: (folderPath) => ipcRenderer.invoke('watch:folder', folderPath),
+  watchFolder: (folderPath, options) => ipcRenderer.invoke('watch:folder', folderPath, options),
 
   // Exports
   exportPdf: (html, defaultName) => ipcRenderer.invoke('export:pdf', { html, defaultName }),

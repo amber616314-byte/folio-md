@@ -37,9 +37,57 @@ import type {
   PinBoardState,
   ReadingSession,
   SavedTabSession,
+  SidebarTab,
+  TocItem,
   UpdateInfo,
   UpdateProgress,
 } from '../types';
+
+const EMPTY_TOC: TocItem[] = [];
+
+function updateFolderNodeChildren(
+  nodes: FileTreeNode[],
+  targetKey: string,
+  children: FileTreeNode[]
+): FileTreeNode[] {
+  let changed = false;
+  const next = nodes.map((node) => {
+    if (node.type !== 'folder') return node;
+    const nodeKey = node.path.replace(/\\/g, '/').toLowerCase();
+    if (nodeKey === targetKey) {
+      changed = true;
+      return { ...node, loaded: true, children };
+    }
+    if (node.children && node.children.length > 0 && targetKey.startsWith(`${nodeKey}/`)) {
+      const updated = updateFolderNodeChildren(node.children, targetKey, children);
+      if (updated !== node.children) {
+        changed = true;
+        return { ...node, children: updated };
+      }
+    }
+    return node;
+  });
+  return changed ? next : nodes;
+}
+
+function mergeShallowRootTree(
+  prevTree: FileTreeNode[],
+  nextRoot: FileTreeNode[]
+): FileTreeNode[] {
+  if (prevTree.length === 0) return nextRoot;
+  const prevByPath = new Map<string, FileTreeNode>();
+  for (const node of prevTree) {
+    if (node.type === 'folder' && node.loaded && node.children) {
+      prevByPath.set(node.path.replace(/\\/g, '/').toLowerCase(), node);
+    }
+  }
+  if (prevByPath.size === 0) return nextRoot;
+  return nextRoot.map((node) => {
+    if (node.type !== 'folder' || node.loaded) return node;
+    const prev = prevByPath.get(node.path.replace(/\\/g, '/').toLowerCase());
+    return prev ? { ...node, loaded: true, children: prev.children } : node;
+  });
+}
 
 const RichEditorPane = lazy(() => import('./RichEditorPane'));
 
@@ -678,13 +726,24 @@ export const App: React.FC = () => {
           leftSidebarTab: 'files',
           focusMode: false,
         });
-        window.folioAPI.watchFolder(res.folderPath);
+        window.folioAPI.watchFolder(res.folderPath, {
+          isLargeWorkspace: Boolean(res.isLargeWorkspace),
+        });
       } else if (res.error) {
         pushToast(res.error, true);
       }
     },
     [updateSettings, pushToast]
   );
+
+  const handleLoadFolderChildren = useCallback(async (dirPath: string) => {
+    if (!window.folioAPI?.readFolderChildren) return;
+    const res = await window.folioAPI.readFolderChildren(dirPath);
+    if (res.ok && res.children) {
+      const targetKey = normalizePathKey(dirPath);
+      setFolderTree((prev) => updateFolderNodeChildren(prev, targetKey, res.children!));
+    }
+  }, []);
 
   const openFilePath = useCallback(
     async (filePath: string) => {
@@ -842,7 +901,9 @@ export const App: React.FC = () => {
           setFolderPath(res.folderPath);
           setFolderName(res.name || res.folderPath);
           setFolderTree(res.tree);
-          window.folioAPI.watchFolder(res.folderPath);
+          window.folioAPI.watchFolder(res.folderPath, {
+            isLargeWorkspace: Boolean(res.isLargeWorkspace),
+          });
         }
       }
     })();
@@ -899,10 +960,10 @@ export const App: React.FC = () => {
       }
     );
 
-    const unsubFolder = window.folioAPI.onFolderChanged(({ folderPath: changedPath, tree }) => {
+    const unsubFolder = window.folioAPI.onFolderChanged(({ folderPath: changedPath, tree, shallow }) => {
       setFolderPath((curr) => {
         if (curr && normalizePathKey(curr) === normalizePathKey(changedPath)) {
-          setFolderTree(tree);
+          setFolderTree((prev) => (shallow ? mergeShallowRootTree(prev, tree) : tree));
         }
         return curr;
       });
@@ -1021,8 +1082,20 @@ export const App: React.FC = () => {
       leftSidebarTab: 'files',
       focusMode: false,
     });
-    window.folioAPI.watchFolder(res.folderPath);
+    window.folioAPI.watchFolder(res.folderPath, {
+      isLargeWorkspace: Boolean(res.isLargeWorkspace),
+    });
   }, [updateSettings]);
+
+  const handleSelectSidebarTab = useCallback(
+    (tab: SidebarTab) => updateSettings({ leftSidebarTab: tab }),
+    [updateSettings]
+  );
+
+  const handleCollapseSidebar = useCallback(
+    () => updateSettings({ showLeftSidebar: false }),
+    [updateSettings]
+  );
 
   const handleRefreshFolder = useCallback(async () => {
     if (folderPath) {
@@ -1951,26 +2024,27 @@ export const App: React.FC = () => {
           language={settings.language}
           isMac={isMac}
           activeTab={settings.leftSidebarTab}
-          onSelectTab={(tab) => updateSettings({ leftSidebarTab: tab })}
+          onSelectTab={handleSelectSidebarTab}
           folderPath={folderPath}
           folderName={folderName}
           tree={folderTree}
           activeFilePath={activeTab.filePath}
           recentFiles={settings.recentFiles}
-          toc={rendered.toc}
-          activeHeadingId={activeHeadingId}
+          toc={settings.leftSidebarTab === 'outline' ? rendered.toc : EMPTY_TOC}
+          activeHeadingId={settings.leftSidebarTab === 'outline' ? activeHeadingId : null}
           searchFocusRequest={sidebarSearchFocusRequest}
           onOpenFile={handleOpenFileDialog}
           onOpenFolder={handleOpenFolderDialog}
           onNewBlankTab={handleNewBlankTab}
           onRefreshFolder={handleRefreshFolder}
+          onLoadFolderChildren={handleLoadFolderChildren}
           onOpenFilePath={openFilePath}
           onOpenSearchMatch={handleOpenSearchMatch}
           onRemoveRecentFile={handleRemoveRecentFile}
           onClearRecentFiles={handleClearRecentFiles}
           onCreateFileInFolder={handleCreateFileInFolder}
           onJumpToHeading={handleJumpToHeading}
-          onCollapse={() => updateSettings({ showLeftSidebar: false })}
+          onCollapse={handleCollapseSidebar}
         />
       )}
 
@@ -2203,6 +2277,7 @@ export const App: React.FC = () => {
                 fontStyle={settings.fontStyle}
                 customFontFamily={settings.customFontFamily}
                 contentWidth={settings.contentWidth}
+                layoutKey={`${settings.viewMode}:${settings.focusMode}:${settings.showLeftSidebar}:${settings.showRightOutline}`}
                 findQuery={findQuery}
                 findIndex={findIndex}
                 scrollToHeadingRequest={previewScrollRequest}

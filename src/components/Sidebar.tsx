@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
   Clock,
   FilePlus2,
   FileText,
@@ -40,6 +41,7 @@ interface SidebarProps {
   onOpenFolder: () => void;
   onNewBlankTab: () => void;
   onRefreshFolder: () => void;
+  onLoadFolderChildren?: (dirPath: string) => Promise<void>;
   onOpenFilePath: (filePath: string) => void;
   onOpenSearchMatch?: (filePath: string, sourceLine: number) => void;
   onRemoveRecentFile: (filePath: string) => void;
@@ -47,6 +49,17 @@ interface SidebarProps {
   onCreateFileInFolder: (fileName: string) => Promise<void>;
   onJumpToHeading: (id: string) => void;
   onCollapse: () => void;
+}
+
+const TREE_ROW_HEIGHT = 28;
+const TREE_OVERSCAN = 12;
+
+interface VisibleTreeRow {
+  key: string;
+  kind: 'node' | 'loading';
+  node?: FileTreeNode;
+  depth: number;
+  isExpanded?: boolean;
 }
 
 function filterTree(nodes: FileTreeNode[], query: string): FileTreeNode[] {
@@ -64,12 +77,40 @@ function filterTree(nodes: FileTreeNode[], query: string): FileTreeNode[] {
           children: filteredChildren.length > 0 ? filteredChildren : node.children,
         });
       }
+    } else if (node.name.toLowerCase().includes(q)) {
+      result.push(node);
     }
   }
   return result;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+function flattenVisibleRows(
+  nodes: FileTreeNode[],
+  expandedDirs: Set<string>,
+  loadingDirs: Set<string>,
+  forceExpandAll: boolean,
+  depth = 0,
+  out: VisibleTreeRow[] = []
+): VisibleTreeRow[] {
+  for (const node of nodes) {
+    if (node.type === 'folder') {
+      const isExpanded = forceExpandAll || expandedDirs.has(node.path);
+      out.push({ key: node.path, kind: 'node', node, depth, isExpanded });
+      if (isExpanded) {
+        if (loadingDirs.has(node.path) && !node.children) {
+          out.push({ key: `${node.path}::__loading__`, kind: 'loading', depth: depth + 1 });
+        } else if (node.children && node.children.length > 0) {
+          flattenVisibleRows(node.children, expandedDirs, loadingDirs, forceExpandAll, depth + 1, out);
+        }
+      }
+    } else {
+      out.push({ key: node.path, kind: 'node', node, depth });
+    }
+  }
+  return out;
+}
+
+const SidebarInner: React.FC<SidebarProps> = ({
   language,
   isMac = false,
   activeTab,
@@ -86,6 +127,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenFolder,
   onNewBlankTab,
   onRefreshFolder,
+  onLoadFolderChildren,
   onOpenFilePath,
   onOpenSearchMatch,
   onRemoveRecentFile,
@@ -99,13 +141,42 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [contentSearching, setContentSearching] = useState(false);
   const [contentResults, setContentResults] = useState<FolderSearchFileResult[]>([]);
   const [contentTotalMatches, setContentTotalMatches] = useState(0);
-  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set());
+  // Default all subfolders collapsed so huge workspaces (30k+ docs) stay tidy and render instantaneously
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
+  const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
   const [creatingFile, setCreatingFile] = useState(false);
   const [newFileName, setNewFileName] = useState('');
+  const [treeScrollTop, setTreeScrollTop] = useState(0);
+  const [treeViewportHeight, setTreeViewportHeight] = useState(640);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const sidebarBodyRef = useRef<HTMLDivElement>(null);
   const searchSeqRef = useRef(0);
   const lastFocusTokenRef = useRef(0);
   const msg = getMessages(language);
+
+  // Reset expanded folders & scroll offset whenever workspace root switches
+  useEffect(() => {
+    setExpandedDirs(new Set());
+    setLoadingDirs(new Set());
+    setTreeScrollTop(0);
+    if (sidebarBodyRef.current) {
+      sidebarBodyRef.current.scrollTop = 0;
+    }
+  }, [folderPath]);
+
+  // Keep virtual list viewport height in sync with sidebar container size
+  useEffect(() => {
+    const el = sidebarBodyRef.current;
+    if (!el || activeTab !== 'files') return;
+    const updateHeight = () => {
+      if (el.clientHeight > 0) setTreeViewportHeight(el.clientHeight);
+    };
+    updateHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(updateHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [activeTab, folderPath]);
 
   useEffect(() => {
     if (!searchFocusRequest || searchFocusRequest.token === lastFocusTokenRef.current) return;
@@ -158,6 +229,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const filteredTree = useMemo(() => filterTree(tree, filterText), [tree, filterText]);
 
+  const visibleRows = useMemo(
+    () =>
+      flattenVisibleRows(
+        filteredTree,
+        expandedDirs,
+        loadingDirs,
+        Boolean(filterText.trim())
+      ),
+    [filteredTree, expandedDirs, loadingDirs, filterText]
+  );
+
+  const normalizedActiveFile = useMemo(
+    () => (activeFilePath ? activeFilePath.replace(/\\/g, '/').toLowerCase() : ''),
+    [activeFilePath]
+  );
+
+  const handleTreeScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    setTreeScrollTop(e.currentTarget.scrollTop);
+  }, []);
+
   const duplicateRecentNames = useMemo(() => {
     const counts = new Map<string, number>();
     for (const item of recentFiles) {
@@ -176,14 +267,42 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return parts.length >= 2 ? parts[parts.length - 2] : '';
   };
 
-  const toggleDir = (dirPath: string) => {
-    setCollapsedDirs((prev) => {
-      const next = new Set(prev);
-      if (next.has(dirPath)) next.delete(dirPath);
-      else next.add(dirPath);
-      return next;
-    });
-  };
+  const toggleDir = useCallback(
+    (node: FileTreeNode) => {
+      const dirPath = node.path;
+      const isExpanding = !expandedDirs.has(dirPath);
+      setExpandedDirs((prev) => {
+        const next = new Set(prev);
+        if (next.has(dirPath)) next.delete(dirPath);
+        else next.add(dirPath);
+        return next;
+      });
+      if (isExpanding && node.loaded === false && !node.children && onLoadFolderChildren) {
+        setLoadingDirs((prev) => {
+          const next = new Set(prev);
+          next.add(dirPath);
+          return next;
+        });
+        void onLoadFolderChildren(dirPath).finally(() => {
+          setLoadingDirs((prev) => {
+            if (!prev.has(dirPath)) return prev;
+            const next = new Set(prev);
+            next.delete(dirPath);
+            return next;
+          });
+        });
+      }
+    },
+    [expandedDirs, onLoadFolderChildren]
+  );
+
+  const collapseAllDirs = useCallback(() => {
+    setExpandedDirs(new Set());
+    if (sidebarBodyRef.current && sidebarBodyRef.current.scrollTop > 0) {
+      sidebarBodyRef.current.scrollTop = 0;
+      setTreeScrollTop(0);
+    }
+  }, []);
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -196,54 +315,103 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setCreatingFile(false);
   };
 
-  const renderNodes = (nodes: FileTreeNode[], depth = 0): React.ReactNode => {
-    return nodes.map((node) => {
-      if (node.type === 'folder') {
-        const isCollapsed = !filterText.trim() && collapsedDirs.has(node.path);
-        return (
-          <div key={node.path}>
-            <button
-              type="button"
-              className="tree-row"
-              style={{ paddingLeft: `${8 + depth * 13}px` }}
-              onClick={() => toggleDir(node.path)}
-              title={node.path}
-            >
-              {isCollapsed ? (
-                <ChevronRight size={12.5} strokeWidth={1.7} />
-              ) : (
-                <ChevronDown size={12.5} strokeWidth={1.7} />
-              )}
-              {isCollapsed ? (
-                <Folder size={13.5} strokeWidth={1.6} style={{ flexShrink: 0, opacity: 0.72 }} />
-              ) : (
-                <FolderOpen size={13.5} strokeWidth={1.6} style={{ flexShrink: 0, opacity: 0.9 }} />
-              )}
-              <span className="tree-row-name">{node.name}</span>
-            </button>
-            {!isCollapsed && node.children && renderNodes(node.children, depth + 1)}
+  const renderVirtualTree = () => {
+    const totalCount = visibleRows.length;
+    const totalHeight = totalCount * TREE_ROW_HEIGHT;
+    const startIdx = Math.max(0, Math.floor(treeScrollTop / TREE_ROW_HEIGHT) - TREE_OVERSCAN);
+    const endIdx = Math.min(
+      totalCount,
+      Math.ceil((treeScrollTop + treeViewportHeight) / TREE_ROW_HEIGHT) + TREE_OVERSCAN
+    );
+
+    const renderedSlice: React.ReactNode[] = [];
+    for (let idx = startIdx; idx < endIdx; idx++) {
+      const row = visibleRows[idx];
+      const top = idx * TREE_ROW_HEIGHT;
+      if (row.kind === 'loading') {
+        renderedSlice.push(
+          <div
+            key={row.key}
+            className="tree-row tree-row-loading"
+            style={{
+              position: 'absolute',
+              top,
+              left: 0,
+              right: 0,
+              paddingLeft: `${22 + row.depth * 13}px`,
+            }}
+          >
+            <span className="tree-row-name">{msg.sidebar.loadingFolder}</span>
           </div>
         );
+        continue;
       }
 
-      const isActive =
-        activeFilePath &&
-        node.path.replace(/\\/g, '/').toLowerCase() ===
-          activeFilePath.replace(/\\/g, '/').toLowerCase();
-      return (
-        <button
-          key={node.path}
-          type="button"
-          className={`tree-row ${isActive ? 'active' : ''}`}
-          style={{ paddingLeft: `${22 + depth * 13}px` }}
-          onClick={() => onOpenFilePath(node.path)}
-          title={node.path}
-        >
-          <FileText size={13} strokeWidth={1.6} style={{ flexShrink: 0, opacity: isActive ? 0.9 : 0.55 }} />
-          <span className="tree-row-name">{node.name.replace(/\.(md|markdown)$/i, '')}</span>
-        </button>
-      );
-    });
+      const node = row.node!;
+      if (node.type === 'folder') {
+        const isExpanded = Boolean(row.isExpanded);
+        renderedSlice.push(
+          <button
+            key={row.key}
+            type="button"
+            className="tree-row"
+            data-tree-folder={node.path}
+            data-expanded={isExpanded ? 'true' : 'false'}
+            style={{
+              position: 'absolute',
+              top,
+              left: 0,
+              right: 0,
+              paddingLeft: `${8 + row.depth * 13}px`,
+            }}
+            onClick={() => toggleDir(node)}
+            title={node.path}
+          >
+            {isExpanded ? (
+              <ChevronDown size={12.5} strokeWidth={1.7} style={{ flexShrink: 0 }} />
+            ) : (
+              <ChevronRight size={12.5} strokeWidth={1.7} style={{ flexShrink: 0 }} />
+            )}
+            {isExpanded ? (
+              <FolderOpen size={13.5} strokeWidth={1.6} style={{ flexShrink: 0, opacity: 0.9 }} />
+            ) : (
+              <Folder size={13.5} strokeWidth={1.6} style={{ flexShrink: 0, opacity: 0.72 }} />
+            )}
+            <span className="tree-row-name">{node.name}</span>
+          </button>
+        );
+      } else {
+        const isActive =
+          Boolean(normalizedActiveFile) &&
+          node.path.replace(/\\/g, '/').toLowerCase() === normalizedActiveFile;
+        renderedSlice.push(
+          <button
+            key={row.key}
+            type="button"
+            className={`tree-row ${isActive ? 'active' : ''}`}
+            data-tree-file={node.path}
+            style={{
+              position: 'absolute',
+              top,
+              left: 0,
+              right: 0,
+              paddingLeft: `${22 + row.depth * 13}px`,
+            }}
+            onClick={() => onOpenFilePath(node.path)}
+            title={node.path}
+          >
+            <FileText size={13} strokeWidth={1.6} style={{ flexShrink: 0, opacity: isActive ? 0.9 : 0.55 }} />
+            <span className="tree-row-name">{node.name.replace(/\.(md|markdown)$/i, '')}</span>
+          </button>
+        );
+      }
+    }
+
+    return (
+      <div className="tree-virtual-list" data-total-rows={totalCount} style={{ height: totalHeight }}>
+        {renderedSlice}
+      </div>
+    );
   };
 
   return (
@@ -309,6 +477,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     title={msg.sidebar.newFileInFolder}
                   >
                     <FilePlus2 size={13.5} strokeWidth={1.6} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    data-action="collapse-all-folders"
+                    style={{ height: 24, minWidth: 24, padding: 0 }}
+                    onClick={collapseAllDirs}
+                    disabled={expandedDirs.size === 0}
+                    title={msg.sidebar.collapseAllFolders}
+                  >
+                    <ChevronsDownUp size={13.5} strokeWidth={1.6} />
                   </button>
                   <button
                     type="button"
@@ -404,7 +583,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </>
           )}
 
-          <div className="sidebar-body">
+          <div ref={sidebarBodyRef} className="sidebar-body" onScroll={handleTreeScroll}>
             {folderPath ? (
               searchMode === 'content' && filterText.trim() ? (
                 contentSearching ? (
@@ -459,8 +638,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 ) : (
                   <div className="sidebar-empty">{msg.sidebar.noContentMatches}</div>
                 )
-              ) : filteredTree.length > 0 ? (
-                renderNodes(filteredTree)
+              ) : visibleRows.length > 0 ? (
+                renderVirtualTree()
               ) : (
                 <div className="sidebar-empty">
                   {filterText.trim() ? msg.sidebar.noMatchingDocs : msg.sidebar.noMarkdownInFolder}
@@ -583,3 +762,5 @@ export const Sidebar: React.FC<SidebarProps> = ({
     </aside>
   );
 };
+
+export const Sidebar = React.memo(SidebarInner);

@@ -23,6 +23,7 @@ const {
   createDefaultPinState,
 } = require('../electron/pinStore.cjs');
 const { searchFolderContent } = require('../electron/folderSearch.cjs');
+const { readFolderLevel, readInitialFolderTree } = require('../electron/folderTree.cjs');
 const {
   installThemeFromFile,
   listInstalledThemes,
@@ -626,8 +627,11 @@ async function runTests() {
         saveAsDialog: async () => ({ ok: false, canceled: true }),
         createFileInFolder: async () => ({ ok: false }),
         revealInExplorer: async () => true,
-        openFolderDialog: async () => null,
+        openFolderDialog: async () => window.__E2E__.nextFolderDialog || null,
         readFolderTree: async (fp) => {
+          if (window.__E2E__.customFolderTrees && window.__E2E__.customFolderTrees[fp]) {
+            return window.__E2E__.customFolderTrees[fp];
+          }
           if (fp === winDir) {
             return {
               ok: true,
@@ -641,6 +645,14 @@ async function runTests() {
             };
           }
           return { ok: false };
+        },
+        readFolderChildren: async (dirPath) => {
+          window.__E2E__.readFolderChildrenCalls = window.__E2E__.readFolderChildrenCalls || [];
+          window.__E2E__.readFolderChildrenCalls.push(dirPath);
+          if (window.__E2E__.customFolderChildren && window.__E2E__.customFolderChildren[dirPath]) {
+            return { ok: true, dirPath, children: window.__E2E__.customFolderChildren[dirPath] };
+          }
+          return { ok: true, dirPath, children: [] };
         },
         searchFolderContent: async (_fp, q) => {
           const lq = String(q || '').toLowerCase();
@@ -2270,7 +2282,205 @@ async function runTests() {
     assert.ok(wysiwygPasteState.origSrc.startsWith('./assets/'), `WYSIWYG image must preserve relative data-orig-src, got: ${wysiwygPasteState.origSrc}`);
     assert.ok(wysiwygPasteState.renderSrc.startsWith('folio-file://local?path='), 'WYSIWYG image must render via folio-file:// URL');
     assert.equal(wysiwygPasteState.hasInsertBtn, true, 'WYSIWYG toolbar must expose insert-image button');
-    console.log('PASS [34/34] Image asset store, unsaved-doc guard, Source/WYSIWYG paste & undo verified');
+    console.log('PASS [34/36] Image asset store, unsaved-doc guard, Source/WYSIWYG paste & undo verified');
+
+    // TEST 35: Table floating action buttons (.table-width-btn vs .excerpt-pin-btn) must NEVER overlap
+    await evalJS(`(() => {
+      window.__E2E__.wideTableMd = [
+        '# Wide Table Button Overlap Check',
+        '',
+        '| Service | Region | Primary Cluster | Replica Cluster | Throughput | P99 Latency | Owner Team |',
+        '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+        '| auth-gateway | us-east-1 | prod-east-alpha-01 | prod-west-beta-02 | 42,800 req/s | 14.2 ms | Platform Security |',
+        '| search-index | eu-west-1 | prod-eu-gamma-03 | prod-eu-delta-04 | 18,400 req/s | 28.9 ms | Discovery Core |',
+        '',
+      ].join('\\n');
+    })()`);
+    await evalJS(`document.querySelector('button[data-view-mode="split"]')?.click()`);
+    await sleep(160);
+    await evalJS(`(() => {
+      const ta = document.querySelector('.editor-textarea');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, window.__E2E__.wideTableMd);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await sleep(180);
+    await evalJS(`document.querySelector('button[data-view-mode="read"]')?.click()`);
+    await sleep(160);
+    // Enter Focus mode temporarily so preview viewport (~1272px) guarantees wide-table breakout toggle
+    await evalJS(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, shiftKey: true, bubbles: true }))`);
+    await sleep(260);
+
+    const measureTableButtons = async () =>
+      evalJS(`(() => {
+        const wrap = document.querySelector('.md-body .table-scroll');
+        const actions = wrap?.querySelector(':scope > .table-actions');
+        const widthBtn = actions?.querySelector('.table-width-btn');
+        const pinBtn = actions?.querySelector('.excerpt-pin-btn[data-pin-kind="table"]');
+        if (!wrap || !actions || !widthBtn || !pinBtn) return { ok: false };
+        const wr = widthBtn.getBoundingClientRect();
+        const pr = pinBtn.getBoundingClientRect();
+        const overlapX = Math.min(wr.right, pr.right) - Math.max(wr.left, pr.left);
+        const overlapY = Math.min(wr.bottom, pr.bottom) - Math.max(wr.top, pr.top);
+        return {
+          ok: true,
+          dataWidth: document.documentElement.dataset.width,
+          articleWidth: document.querySelector('.md-body')?.clientWidth || 0,
+          wrapWidth: wrap.getBoundingClientRect().width,
+          isWide: wrap.classList.contains('is-wide-table'),
+          hasHscroll: wrap.classList.contains('has-hscroll'),
+          widthBtnHidden: widthBtn.hidden,
+          widthRect: { left: wr.left, right: wr.right, width: wr.width, height: wr.height },
+          pinRect: { left: pr.left, right: pr.right, width: pr.width, height: pr.height },
+          overlaps: overlapX > 0.5 && overlapY > 0.5,
+          gapPx: Math.max(pr.left - wr.right, wr.left - pr.right),
+        };
+      })()`);
+
+    const wideBtnGeom = await measureTableButtons();
+    assert.equal(wideBtnGeom.ok, true, 'Wide table must render .table-actions with both width & pin buttons');
+    assert.equal(wideBtnGeom.widthBtnHidden, false, `Wide table width toggle button must be visible: ${JSON.stringify(wideBtnGeom)}`);
+    assert.equal(wideBtnGeom.overlaps, false, `Table width & pin buttons must NOT overlap when expanded: ${JSON.stringify(wideBtnGeom)}`);
+    assert.ok(wideBtnGeom.gapPx >= 4, `Table buttons must have clean visual gap (>=4px), got: ${wideBtnGeom.gapPx}`);
+
+    // Click width button to toggle compact mode -> re-verify ZERO overlap in compact/hscroll mode too!
+    await evalJS(`document.querySelector('.md-body .table-actions .table-width-btn')?.click()`);
+    await sleep(200);
+    const compactBtnGeom = await measureTableButtons();
+    assert.equal(compactBtnGeom.ok, true);
+    assert.equal(compactBtnGeom.widthBtnHidden, false);
+    assert.equal(compactBtnGeom.overlaps, false, `Table width & pin buttons must NOT overlap when compact: ${JSON.stringify(compactBtnGeom)}`);
+    assert.ok(compactBtnGeom.gapPx >= 4, `Compact table buttons must keep clean visual gap (>=4px), got: ${compactBtnGeom.gapPx}`);
+    // Exit Focus mode so sidebar is visible again for Test 36
+    await evalJS(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await sleep(160);
+    console.log('PASS [35/36] Wide & compact table action buttons sit cleanly side-by-side with zero overlap');
+
+    // TEST 36: Large Folder Lazy Loading (folderTree.cjs) + Default Collapsed + Virtualized Sidebar + Collapse All
+    const treeTestRoot = path.join(tmpDir, 'folder-tree-test');
+    const subA = path.join(treeTestRoot, 'sub-a');
+    const emptySub = path.join(treeTestRoot, 'empty-non-md');
+    fs.mkdirSync(subA, { recursive: true });
+    fs.mkdirSync(emptySub, { recursive: true });
+    fs.writeFileSync(path.join(treeTestRoot, 'root.md'), '# Root\n', 'utf-8');
+    fs.writeFileSync(path.join(subA, 'child.md'), '# Child\n', 'utf-8');
+    fs.writeFileSync(path.join(emptySub, 'binary.bin'), Buffer.from([1, 2, 3]));
+
+    const mdExts = new Set(['.md', '.markdown', '.txt']);
+    const ignored = new Set(['node_modules', '.git']);
+
+    // 36a: Normal small folder scans eagerly & prunes empty non-md directory
+    const smallScan = await readInitialFolderTree(treeTestRoot, { ignoredDirs: ignored, mdExtensions: mdExts });
+    assert.equal(smallScan.isLargeWorkspace, false, 'Small folder must complete eager fast-path');
+    assert.equal(smallScan.tree.some((n) => n.name === 'empty-non-md'), false, 'Small folder must prune non-md directories');
+    assert.equal(smallScan.tree.find((n) => n.name === 'sub-a')?.loaded, true, 'Small folder children must be marked loaded');
+
+    // 36b: Huge folder (simulated by tight budget) falls back immediately to lazy shallow root & loads children on demand
+    const hugeScan = await readInitialFolderTree(treeTestRoot, {
+      ignoredDirs: ignored,
+      mdExtensions: mdExts,
+      maxScanEntries: 1,
+    });
+    assert.equal(hugeScan.isLargeWorkspace, true, 'Over-budget folder must immediately switch to lazy workspace mode');
+    const lazySubA = hugeScan.tree.find((n) => n.name === 'sub-a');
+    assert.ok(lazySubA && lazySubA.loaded === false && !lazySubA.children, 'Lazy root folder must defer subfolder children');
+    const loadedSubA = await readFolderLevel(subA, { ignoredDirs: ignored, mdExtensions: mdExts });
+    assert.equal(loadedSubA.length, 1);
+    assert.equal(loadedSubA[0].name, 'child.md', 'readFolderLevel must lazily return direct Markdown children');
+
+    // 36c: Live Renderer E2E — 5,100-item huge workspace: default collapsed, virtualized DOM (< 80 nodes), lazy expand & Collapse All
+    await evalJS(`(() => {
+      const root = 'C:\\\\huge-vault';
+      const nodes = [];
+      for (let i = 0; i < 100; i++) {
+        nodes.push({
+          name: 'Folder-' + String(i).padStart(3, '0'),
+          path: root + '\\\\Folder-' + String(i).padStart(3, '0'),
+          type: 'folder',
+          loaded: false,
+        });
+      }
+      for (let i = 0; i < 5000; i++) {
+        nodes.push({
+          name: 'Note-' + String(i).padStart(5, '0') + '.md',
+          path: root + '\\\\Note-' + String(i).padStart(5, '0') + '.md',
+          type: 'file',
+          ext: '.md',
+        });
+      }
+      window.__E2E__.customFolderTrees = window.__E2E__.customFolderTrees || {};
+      window.__E2E__.customFolderTrees[root] = {
+        ok: true,
+        folderPath: root,
+        name: 'huge-vault',
+        tree: nodes,
+        isLargeWorkspace: true,
+      };
+      window.__E2E__.customFolderChildren = window.__E2E__.customFolderChildren || {};
+      window.__E2E__.customFolderChildren[root + '\\\\Folder-000'] = [
+        { name: 'LazyChild.md', path: root + '\\\\Folder-000\\\\LazyChild.md', type: 'file', ext: '.md' },
+      ];
+      window.__E2E__.readFolderChildrenCalls = [];
+      window.__E2E__.nextFolderDialog = {
+        folderPath: root,
+        name: 'huge-vault',
+        tree: nodes,
+        isLargeWorkspace: true,
+      };
+    })()`);
+    // Trigger Open Folder via Ctrl+Shift+O shortcut so it works regardless of sidebar visibility
+    await evalJS(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, shiftKey: true, bubbles: true }))`);
+    await sleep(240);
+
+    const hugeUiBefore = await evalJS(`(() => {
+      const vlist = document.querySelector('.tree-virtual-list');
+      const totalRows = Number(vlist?.getAttribute('data-total-rows') || 0);
+      const renderedRows = vlist ? vlist.querySelectorAll('.tree-row').length : 0;
+      const expandedCount = document.querySelectorAll('.tree-row[data-expanded="true"]').length;
+      const collapseBtn = document.querySelector('[data-action="collapse-all-folders"]');
+      return {
+        totalRows,
+        renderedRows,
+        expandedCount,
+        collapseBtnExists: Boolean(collapseBtn),
+        collapseBtnDisabled: Boolean(collapseBtn?.disabled),
+      };
+    })()`);
+    assert.equal(hugeUiBefore.totalRows, 5100, `Huge vault must register all 5,100 root rows, got: ${JSON.stringify(hugeUiBefore)}`);
+    assert.ok(
+      hugeUiBefore.renderedRows > 0 && hugeUiBefore.renderedRows < 80,
+      `Virtualized sidebar must only mount visible rows (< 80), got: ${hugeUiBefore.renderedRows}`
+    );
+    assert.equal(hugeUiBefore.expandedCount, 0, 'Subfolders must start collapsed by default');
+    assert.equal(hugeUiBefore.collapseBtnExists, true, 'Collapse All button must exist in sidebar toolbar');
+    assert.equal(hugeUiBefore.collapseBtnDisabled, true, 'Collapse All button must be disabled when nothing is expanded');
+
+    // Click lazy Folder-000 -> must invoke readFolderChildren on demand and reveal LazyChild.md
+    await evalJS(`Array.from(document.querySelectorAll('[data-tree-folder]')).find((el) => el.getAttribute('data-tree-folder') === 'C:\\\\huge-vault\\\\Folder-000')?.click()`);
+    await sleep(220);
+    const afterLazyExpand = await evalJS(`({
+      calls: window.__E2E__.readFolderChildrenCalls,
+      hasLazyChild: Array.from(document.querySelectorAll('[data-tree-file]')).some((el) => el.getAttribute('data-tree-file') === 'C:\\\\huge-vault\\\\Folder-000\\\\LazyChild.md'),
+      expandedCount: document.querySelectorAll('.tree-row[data-expanded="true"]').length,
+      collapseBtnDisabled: Boolean(document.querySelector('[data-action="collapse-all-folders"]')?.disabled),
+    })`);
+    assert.deepEqual(afterLazyExpand.calls, ['C:\\huge-vault\\Folder-000'], 'Expanding unloaded folder must call readFolderChildren once');
+    assert.equal(afterLazyExpand.hasLazyChild, true, 'Lazily loaded child Markdown file must render under expanded folder');
+    assert.equal(afterLazyExpand.expandedCount, 1);
+    assert.equal(afterLazyExpand.collapseBtnDisabled, false, 'Collapse All button must enable when a folder is expanded');
+
+    // Click Collapse All -> must immediately collapse all folders and hide child row
+    await evalJS(`document.querySelector('[data-action="collapse-all-folders"]')?.click()`);
+    await sleep(140);
+    const afterCollapseAll = await evalJS(`({
+      hasLazyChild: Array.from(document.querySelectorAll('[data-tree-file]')).some((el) => el.getAttribute('data-tree-file') === 'C:\\\\huge-vault\\\\Folder-000\\\\LazyChild.md'),
+      expandedCount: document.querySelectorAll('.tree-row[data-expanded="true"]').length,
+      collapseBtnDisabled: Boolean(document.querySelector('[data-action="collapse-all-folders"]')?.disabled),
+    })`);
+    assert.equal(afterCollapseAll.hasLazyChild, false, 'Collapse All must hide expanded children immediately');
+    assert.equal(afterCollapseAll.expandedCount, 0, 'Collapse All must leave zero expanded folders');
+    assert.equal(afterCollapseAll.collapseBtnDisabled, true, 'Collapse All must disable after collapsing all');
+    console.log('PASS [36/36] Large folder lazy loading, virtualized sidebar (<80 DOM rows for 5,100 items) & Collapse All verified');
 
     await require('./test-rich-roundtrip.cjs')(evalJS, sleep);
     await require('./test-preview-cases.cjs')({ win, tmpDir, inlineLocalImagesInHtml });
