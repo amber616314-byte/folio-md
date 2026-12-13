@@ -283,6 +283,7 @@ export const App: React.FC = () => {
   const [findIndex, setFindIndex] = useState(0);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [watchedPath, setWatchedPath] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
@@ -359,6 +360,7 @@ export const App: React.FC = () => {
   const previewArticleRef = useRef<HTMLElement>(null);
   const dragCounterRef = useRef(0);
   const tabsRef = useRef<DocTab[]>(tabs);
+  const getTabContent = useCallback((id: string) => tabsRef.current.find((tab) => tab.id === id)?.content, []);
   const setTabs = useCallback((update: (current: DocTab[]) => DocTab[]) => {
     const next = update(tabsRef.current);
     tabsRef.current = next;
@@ -575,13 +577,18 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const filePath = activeTab.filePath;
-    window.folioAPI?.watchFile(filePath);
-    if (!filePath || !window.folioAPI) return;
+    const api = window.folioAPI;
+    if (!api) return;
+    let cancelled = false;
+    setWatchedPath(null);
+    void api.watchFile(filePath).then((watching) => {
+      if (!cancelled && watching) setWatchedPath(filePath);
+    }).catch(() => {});
+    if (!filePath) return;
 
     // Re-check disk content & encoding whenever a previously backgrounded tab becomes active
-    let cancelled = false;
     const targetTabId = activeTab.id;
-    window.folioAPI.readFile(filePath).then((res) => {
+    api.readFile(filePath).then((res) => {
       if (cancelled || !res.ok || res.content === undefined) return;
       const current = tabsRef.current.find((tab) => tab.id === targetTabId);
       if (
@@ -708,7 +715,7 @@ export const App: React.FC = () => {
       await navigator.clipboard.writeText(prompt);
       pushToast(msg.toasts.aiPromptCopied);
     } catch {
-      pushToast(msg.toasts.aiPromptCopied);
+      pushToast(msg.toasts.copyFailed, true);
     }
   }, [settings.language, pushToast, msg]);
 
@@ -729,6 +736,7 @@ export const App: React.FC = () => {
         window.folioAPI.watchFolder(res.folderPath, {
           isLargeWorkspace: Boolean(res.isLargeWorkspace),
         });
+        return true;
       } else if (res.error) {
         pushToast(res.error, true);
       }
@@ -776,6 +784,12 @@ export const App: React.FC = () => {
         hasBom: Boolean(res.hasBom),
       };
 
+      const alreadyOpen = tabsRef.current.find((t) => normalizePathKey(t.filePath) === normalizePathKey(res.filePath));
+      if (alreadyOpen) {
+        setActiveTabId(alreadyOpen.id);
+        return;
+      }
+      flushActiveRichEditor();
       setTabs((prev) => {
         if (prev.length === 1 && prev[0].isWelcome && prev[0].content === prev[0].savedContent) {
           return [newTab];
@@ -786,7 +800,7 @@ export const App: React.FC = () => {
       setIsScrolled(false);
       recordRecentFile(res.filePath, newTab.title);
     },
-    [tabs, recordRecentFile, pushToast, msg]
+    [setTabs, recordRecentFile, pushToast, msg]
   );
 
   useEffect(() => {
@@ -849,9 +863,14 @@ export const App: React.FC = () => {
         }
 
         if (mounted && loadedTabs.length > 0) {
-          if (explicitFileKey) {
-            // Keep the double-clicked file active and append previous session tabs quietly
-            setTabs((prev) => [...prev, ...loadedTabs]);
+          flushActiveRichEditor();
+          const liveTabs = tabsRef.current;
+          const untouched = liveTabs.length === 1 && liveTabs[0].id === 'welcome-tab'
+            && liveTabs[0].isWelcome && liveTabs[0].content === liveTabs[0].savedContent;
+          if (!untouched || explicitFileKey) {
+            const openPaths = new Set(liveTabs.map((t) => normalizePathKey(t.filePath)));
+            const additional = loadedTabs.filter((t) => !openPaths.has(normalizePathKey(t.filePath)));
+            if (additional.length) setTabs((prev) => [...prev, ...additional]);
           } else {
             const targetActiveKey = normalizePathKey(savedSession.activeFilePath);
             const activeMatch =
@@ -1098,8 +1117,7 @@ export const App: React.FC = () => {
   );
 
   const handleRefreshFolder = useCallback(async () => {
-    if (folderPath) {
-      await loadFolder(folderPath);
+    if (folderPath && await loadFolder(folderPath)) {
       pushToast(msg.toasts.folderRefreshed);
     }
   }, [folderPath, loadFolder, pushToast, msg]);
@@ -1314,6 +1332,7 @@ export const App: React.FC = () => {
       }
 
       let forceWrite = false;
+      let expectedExists = true;
       let confirmedDiskContent: string | undefined;
       let confirmedDiskEncoding: DocTab['sourceEncoding'];
 
@@ -1332,7 +1351,7 @@ export const App: React.FC = () => {
           expectedMtimeMs: snapshot.mtimeMs,
           expectedSavedContent: snapshot.savedContent,
           expectedEncoding: encodingConfirmed ? undefined : snapshot.sourceEncoding,
-          expectedExists: true,
+          expectedExists,
           confirmedDiskContent,
           confirmedDiskEncoding,
           force: forceWrite,
@@ -1347,7 +1366,8 @@ export const App: React.FC = () => {
             ? await window.folioAPI.confirmMissingFile(snapshot.title)
             : window.confirm(msg.conflict.confirmOverwrite(snapshot.title));
           if (!recreate) return false;
-          forceWrite = true;
+          expectedExists = false;
+          forceWrite = false;
           confirmedDiskContent = undefined;
           confirmedDiskEncoding = undefined;
           res = await writePayload();
@@ -1392,6 +1412,7 @@ export const App: React.FC = () => {
           );
           const ok = await confirmOverwrite(snapshot.title);
           if (!ok) return false;
+          expectedExists = true;
           forceWrite = true;
           confirmedDiskContent = res.diskContent;
           confirmedDiskEncoding = res.diskEncoding;
@@ -1581,85 +1602,42 @@ export const App: React.FC = () => {
     };
   }, [getDirtyTabs, confirmEditsBeforeExit, persistSessionNow]);
 
-  const handleExportPdf = useCallback(async () => {
-    if (!window.folioAPI || isExporting) return;
-    setIsExporting(true);
-    try {
-      const { buildStandaloneHtml } = await import('../lib/exportHtml');
-      const baseName = activeTab.title.replace(/\.(md|markdown|mdx|txt)$/i, '');
-      const freshHtml = previewArticleRef.current
-        ? rendered.html
-        : renderMarkdown(activeTab.content, activeTab.dirPath, settings.language).html;
-      const html = await buildStandaloneHtml(
-        previewArticleRef.current,
-        freshHtml,
-        baseName,
-        settings,
-        true,
-        activeCustomTheme
-      );
-      const res = await window.folioAPI.exportPdf(html, baseName);
-      if (res.canceled) return;
-      if (res.ok) pushToast(msg.toasts.pdfExported);
-      else pushToast(res.error || msg.toasts.pdfExportFailed, true);
-    } finally {
-      setIsExporting(false);
-    }
-  }, [activeTab.title, activeTab.content, activeTab.dirPath, rendered.html, settings, activeCustomTheme, isExporting, pushToast, msg]);
+  const exportDocument = useCallback(async (format: 'pdf' | 'html' | 'png') => {
+    const api = window.folioAPI;
+    if (!api || isExporting) return;
+    const write = { pdf: api.exportPdf, html: api.exportHtml, png: api.exportPng }[format];
+    if (!write) return;
 
-  const handleExportHtml = useCallback(async () => {
-    if (!window.folioAPI || isExporting) return;
+    flushActiveRichEditor();
+    const snapshot = tabsRef.current.find((tab) => tab.id === activeTab.id);
+    if (!snapshot) return;
+    const baseName = snapshot.title.replace(/\.(md|markdown|mdown|mkd|mdx|txt)$/i, '');
+    const failed = msg.toasts[`${format}ExportFailed`];
     setIsExporting(true);
     try {
-      const { buildStandaloneHtml } = await import('../lib/exportHtml');
-      const baseName = activeTab.title.replace(/\.(md|markdown|mdx|txt)$/i, '');
-      const freshHtml = previewArticleRef.current
+      // Capture one document before loading export code or awaiting diagram rendering.
+      const html = snapshot.content === deferredContent
         ? rendered.html
-        : renderMarkdown(activeTab.content, activeTab.dirPath, settings.language).html;
-      const html = await buildStandaloneHtml(
-        previewArticleRef.current,
-        freshHtml,
-        baseName,
-        settings,
-        false,
-        activeCustomTheme
-      );
-      const res = await window.folioAPI.exportHtml(html, baseName);
-      if (res.canceled) return;
-      if (res.ok) pushToast(msg.toasts.htmlExported);
-      else pushToast(res.error || msg.toasts.htmlExportFailed, true);
+        : renderMarkdown(snapshot.content, snapshot.dirPath, settings.language).html;
+      const { buildStandaloneHtml, buildPngExportHtml } = await import('../lib/exportHtml');
+      const documentHtml = format === 'png'
+        ? await buildPngExportHtml(html, baseName, settings, activeCustomTheme)
+        : await buildStandaloneHtml(html, baseName, settings, format === 'pdf', activeCustomTheme);
+      const result = await write(documentHtml, baseName);
+      if (result.canceled) return;
+      if (!result.ok) pushToast(result.error || failed, true);
+      else if ('truncated' in result && result.truncated) pushToast(msg.toasts.pngExportedTruncated);
+      else pushToast(msg.toasts[`${format}Exported`]);
+    } catch (error) {
+      pushToast(error instanceof Error ? `${failed}: ${error.message}` : failed, true);
     } finally {
       setIsExporting(false);
     }
-  }, [activeTab.title, activeTab.content, activeTab.dirPath, rendered.html, settings, activeCustomTheme, isExporting, pushToast, msg]);
+  }, [activeTab.id, deferredContent, rendered.html, settings, activeCustomTheme, isExporting, pushToast, msg]);
 
-  const handleExportPng = useCallback(async () => {
-    if (!window.folioAPI?.exportPng || isExporting) return;
-    setIsExporting(true);
-    try {
-      const { buildPngExportHtml } = await import('../lib/exportHtml');
-      const baseName = activeTab.title.replace(/\.(md|markdown|mdx|txt)$/i, '');
-      const freshHtml = previewArticleRef.current
-        ? rendered.html
-        : renderMarkdown(activeTab.content, activeTab.dirPath, settings.language).html;
-      const html = await buildPngExportHtml(
-        previewArticleRef.current,
-        freshHtml,
-        baseName,
-        settings,
-        activeCustomTheme
-      );
-      const res = await window.folioAPI.exportPng(html, baseName);
-      if (res.canceled) return;
-      if (res.ok) {
-        pushToast(res.truncated ? msg.toasts.pngExportedTruncated : msg.toasts.pngExported);
-      } else {
-        pushToast(res.error || msg.toasts.pngExportFailed, true);
-      }
-    } finally {
-      setIsExporting(false);
-    }
-  }, [activeTab.title, activeTab.content, activeTab.dirPath, rendered.html, settings, activeCustomTheme, isExporting, pushToast, msg]);
+  const handleExportPdf = useCallback(() => exportDocument('pdf'), [exportDocument]);
+  const handleExportHtml = useCallback(() => exportDocument('html'), [exportDocument]);
+  const handleExportPng = useCallback(() => exportDocument('png'), [exportDocument]);
 
   const handlePinExcerpt = useCallback(
     async (payload: PinExcerptPayload) => {
@@ -2229,6 +2207,7 @@ export const App: React.FC = () => {
                   }
                 >
                   <RichEditorPane
+                    getTabContent={getTabContent}
                     language={settings.language}
                     tabId={activeTab.id}
                     value={activeTab.content}
@@ -2247,6 +2226,7 @@ export const App: React.FC = () => {
                 </Suspense>
               ) : (
                 <EditorPane
+                  getTabContent={getTabContent}
                   key={activeTab.id}
                   tabId={activeTab.id}
                   language={settings.language}
@@ -2307,6 +2287,7 @@ export const App: React.FC = () => {
         </div>
 
         <StatusBar
+          watching={Boolean(watchedPath && watchedPath === activeTab.filePath)}
           language={settings.language}
           availableUpdate={availableUpdate}
           updateProgress={updateProgress}

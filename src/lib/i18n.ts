@@ -130,6 +130,9 @@ export interface Messages {
     searchModeFiles: string;
     searchModeContent: string;
     searchingContent: string;
+    contentSearchFailed: string;
+    partialSearchResults: string;
+    partialSearchEmpty: string;
     noContentMatches: string;
     contentMatchSummary: (files: number, matches: number) => string;
     noMatchingDocs: string;
@@ -319,8 +322,10 @@ export interface Messages {
     themeInstallFailed: string;
     themeRemoved: (name: string) => string;
     aiPromptCopied: string;
+    copyFailed: string;
     imageInserted: (count: number) => string;
     imageInsertFailed: string;
+    imageTooLarge: string;
     imageNeedsSave: string;
     imageSaveBeforeInsertConfirm: string;
     imageDropRequiresEdit: string;
@@ -443,6 +448,9 @@ const ZH_CN: Messages = {
     searchModeFiles: '文件',
     searchModeContent: '全文',
     searchingContent: '正在搜索全文…',
+    contentSearchFailed: '搜索失败，请检查目录能否访问后重试。',
+    partialSearchResults: '仅显示部分结果。可在更小的目录中搜索。',
+    partialSearchEmpty: '已搜索的文件中没有匹配项，部分文件未搜索。请缩小目录范围后重试。',
     noContentMatches: '当前目录中没有匹配的正文内容。',
     contentMatchSummary: (files, matches) => `${files} 篇文档 · ${matches} 处命中`,
     noMatchingDocs: '无匹配文档。',
@@ -647,8 +655,10 @@ const ZH_CN: Messages = {
     themeInstallFailed: '主题包校验或安装失败',
     themeRemoved: (name) => `已卸载主题「${name}」`,
     aiPromptCopied: '已复制 AI 主题制作提示词，发给任意大模型即可生成主题包',
+    copyFailed: '无法写入剪贴板',
     imageInserted: (count) => (count === 1 ? '图片已保存至 assets 并插入' : `已保存并插入 ${count} 张图片`),
     imageInsertFailed: '图片保存或插入失败',
+    imageTooLarge: '图片不能超过 25 MB。',
     imageNeedsSave: '请先保存当前文档，再插入本地图片',
     imageSaveBeforeInsertConfirm: '插入本地图片前需要先保存当前文档，现在保存吗？',
     imageDropRequiresEdit: '切换到「分屏」或「编辑」模式后，拖入图片可直接插入文档',
@@ -771,6 +781,9 @@ const EN: Messages = {
     searchModeFiles: 'Files',
     searchModeContent: 'Text',
     searchingContent: 'Searching folder…',
+    contentSearchFailed: 'Search failed. Check that the folder is accessible and try again.',
+    partialSearchResults: 'Showing partial results. Try searching a smaller folder.',
+    partialSearchEmpty: 'No matches in the files searched. Some files were skipped. Try a smaller folder.',
     noContentMatches: 'No matching text found in folder.',
     contentMatchSummary: (files, matches) => `${files} ${files === 1 ? 'file' : 'files'} · ${matches} ${matches === 1 ? 'match' : 'matches'}`,
     noMatchingDocs: 'No matching documents.',
@@ -975,9 +988,11 @@ const EN: Messages = {
     themeInstallFailed: 'Failed to validate or install theme package',
     themeRemoved: (name) => `Uninstalled theme "${name}"`,
     aiPromptCopied: 'Copied AI theme prompt — paste it into any AI agent to generate a theme',
+    copyFailed: 'Could not write to the clipboard',
     imageInserted: (count) =>
       count === 1 ? 'Saved image to assets and inserted' : `Saved and inserted ${count} images`,
     imageInsertFailed: 'Failed to save or insert image',
+    imageTooLarge: 'Images must be 25 MB or smaller.',
     imageNeedsSave: 'Save this document first before inserting local images',
     imageSaveBeforeInsertConfirm: 'Please save this document before inserting local images. Save now?',
     imageDropRequiresEdit: 'Switch to Split or Edit mode to drop images into the document',

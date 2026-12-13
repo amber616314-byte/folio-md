@@ -2,6 +2,7 @@ import MarkdownIt from 'markdown-it';
 import taskLists from 'markdown-it-task-lists';
 import DOMPurify from 'dompurify';
 import TurndownService from 'turndown';
+import { formatMarkdownImage, toFolioFileUrl } from './editorImages';
 import { SAFE_URI_REGEXP, mathPlugin, resolveLocalPath } from './markdown';
 
 interface EditorParseEnv {
@@ -30,6 +31,13 @@ function createEditorMarkdownParser(): InstanceType<typeof MarkdownIt> {
   md.renderer.rules.math_inline = (tokens, idx) => sourceInline(tokens[idx].markup);
   md.renderer.rules.math_block = (tokens, idx) => sourceBlock(tokens[idx].markup);
   md.renderer.rules.html_block = (tokens, idx) => sourceBlock(tokens[idx].content.replace(/\n$/, ''));
+  const renderFence = md.renderer.rules.fence!;
+  md.renderer.rules.fence = (tokens, idx, options, env, renderer) => {
+    const token = tokens[idx];
+    const opening = md.utils.escapeHtml(token.markup + token.info);
+    return renderFence(tokens, idx, options, env, renderer)
+      .replace('<pre>', () => `<pre data-markdown-fence="${opening}">`);
+  };
   md.renderer.rules.softbreak = () => '<br data-markdown-break="soft">';
   md.renderer.rules.ordered_list_open = (tokens, idx, options, _env, renderer) => {
     tokens[idx].attrSet('data-delimiter', tokens[idx].markup);
@@ -56,6 +64,77 @@ function createEditorMarkdownParser(): InstanceType<typeof MarkdownIt> {
     return true;
   }, { alt: ['paragraph', 'reference'] });
   md.renderer.rules.editor_footnote_definition = (tokens, idx) => sourceBlock(tokens[idx].content);
+
+  // Keep adjacent definitions together at their original position, including unused labels.
+  md.core.ruler.before('strip_references', 'editor_definitions', (state) => {
+    if (!state.env.references) return;
+    const lines = state.src.split('\n');
+    let previous: typeof state.tokens[number] | undefined;
+    for (const token of state.tokens) {
+      if (token.type !== 'reference_definition' || !token.map) {
+        previous = undefined;
+        continue;
+      }
+      const [start, end] = token.map;
+      const block = lines.slice(start, end);
+      if (token.level > 0) {
+        const indent = block[0].indexOf('[');
+        block[0] = block[0].slice(indent);
+        for (let i = 1; i < block.length; i++) {
+          block[i] = block[i].replace(/^[> \t]+/, (prefix) => prefix.slice(indent));
+        }
+      }
+      if (previous?.map?.[1] === start && previous.level === token.level) {
+        previous.content += '\n' + block.join('\n');
+        previous.map[1] = end;
+      } else {
+        token.type = 'editor_definition';
+        token.hidden = false;
+        token.content = block.join('\n');
+        previous = token;
+      }
+    }
+  });
+  md.renderer.rules.editor_definition = (tokens, idx) => sourceBlock(tokens[idx].content);
+
+  md.inline.ruler.before('link', 'editor_named_reference', (state, silent) => {
+    if (!state.env.references) return false;
+    const start = state.pos;
+    const image = state.src[start] === '!';
+    const open = image ? start + 1 : start;
+    if (state.src[open] !== '[') return false;
+    const close = md.helpers.parseLinkLabel(state, open, !image);
+    if (close < 0 || state.src[close + 1] === '(') return false;
+    const suffix = state.src[close + 1] === '[' ? md.helpers.parseLinkLabel(state, close + 1) : -1;
+    const text = state.src.slice(open + 1, close);
+    const label = suffix > close + 2 ? state.src.slice(close + 2, suffix) : text;
+    const ref = state.env.references[md.utils.normalizeReference(label)];
+    if (!ref) return false;
+    const end = (suffix < 0 ? close : suffix) + 1;
+    if (!silent) {
+      const token = image ? state.push('image', 'img', 0) : state.push('link_open', 'a', 1);
+      token.attrSet('data-markdown-reference', state.src.slice(start, end));
+      token.attrSet(image ? 'src' : 'href', ref.href);
+      if (ref.title) token.attrSet('title', ref.title);
+      if (image) {
+        token.attrSet('alt', '');
+        token.children = [];
+        md.inline.parse(text, md, state.env, token.children);
+      } else {
+        token.attrSet('data-reference-label', label);
+        const max = state.posMax;
+        state.pos = open + 1;
+        state.posMax = close;
+        state.linkLevel++;
+        md.inline.tokenize(state);
+        state.linkLevel--;
+        state.posMax = max;
+        state.push('link_close', 'a', -1);
+      }
+    }
+    state.pos = end;
+    return true;
+  });
 
   md.inline.ruler.before('link', 'editor_reference', (state, silent) => {
     const start = state.pos;
@@ -104,7 +183,7 @@ function createEditorMarkdownParser(): InstanceType<typeof MarkdownIt> {
     ) {
       token.attrSet('data-orig-src', src);
       const abs = resolveLocalPath(parseEnv.dirPath, src);
-      token.attrSet('src', `folio-file://local?path=${encodeURIComponent(abs)}`);
+      token.attrSet('src', toFolioFileUrl(abs));
     }
     return defaultImage(tokens, idx, options, env, self);
   };
@@ -221,19 +300,25 @@ function createMarkdownSerializer(): TurndownService {
     replacement: (content) => `<kbd>${content}</kbd>`,
   });
 
-  // Restore original relative image paths (data-orig-src) instead of folio-file:// URLs
+  td.addRule('referenceLink', {
+    filter: (node) => node.nodeName === 'A' && node.hasAttribute('data-reference-label'),
+    replacement: (content, node) => {
+      const label = node.getAttribute('data-reference-label');
+      const raw = node.getAttribute('data-markdown-reference');
+      if (raw === `[${content}]` || raw === `[${content}][]`) return raw;
+      return `[${content}][${label}]`;
+    },
+  });
+
+  // Restore original relative image paths (data-orig-src) instead of internal URLs
   td.addRule('folioImage', {
     filter: 'img',
     replacement: (_content, node) => {
       const el = node as HTMLImageElement;
-      const alt = (el.getAttribute('alt') || '').replace(/\]/g, '\\]');
+      const reference = el.getAttribute('data-markdown-reference');
+      if (reference) return reference;
       const src = el.getAttribute('data-orig-src') || el.getAttribute('src') || '';
-      const title = el.getAttribute('title');
-      if (!src) return '';
-      const formattedSrc = /[\s()]/.test(src) ? `<${src}>` : src;
-      return title
-        ? `![${alt}](${formattedSrc} "${title.replace(/"/g, '\\"')}")`
-        : `![${alt}](${formattedSrc})`;
+      return src ? formatMarkdownImage(src, el.alt, el.title) : '';
     },
   });
 
@@ -247,19 +332,16 @@ function createMarkdownSerializer(): TurndownService {
       const codeEl = node.firstChild as HTMLElement;
       const className = codeEl.getAttribute('class') || '';
       const langMatch = className.match(/(?:^|\s)language-([^\s]+)/);
-      const lang = langMatch ? langMatch[1] : '';
+      const opening = node.getAttribute('data-markdown-fence')?.match(/^(`{3,}|~{3,})([^\r\n]*)$/);
+      const info = opening?.[2] ?? langMatch?.[1] ?? '';
       const rawCode = (codeEl.textContent || '').replace(/\n$/, '');
-      // Pick a backtick fence strictly longer than any backtick run inside the code block
-      // (CommonMark spec — safely wraps nested ``` AND ~~~~ markdown examples without splitting)
-      let maxTicks = 0;
-      const tickMatches = rawCode.match(/`+/g);
-      if (tickMatches) {
-        for (const run of tickMatches) {
-          if (run.length > maxTicks) maxTicks = run.length;
-        }
+      const marker = opening?.[1][0] ?? '`';
+      let length = opening?.[1].length ?? 3;
+      for (const run of rawCode.match(marker === '~' ? /~+/g : /`+/g) || []) {
+        length = Math.max(length, run.length + 1);
       }
-      const fence = '`'.repeat(Math.max(3, maxTicks + 1));
-      return `\n\n${fence}${lang}\n${rawCode}\n${fence}\n\n`;
+      const fence = marker.repeat(length);
+      return `\n\n${fence}${info}\n${rawCode}\n${fence}\n\n`;
     },
   });
 

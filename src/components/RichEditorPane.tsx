@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { EditorContent, Extension, Node as EditorNode, useEditor } from '@tiptap/react';
+import { EditorContent, Extension, Node as EditorNode, getHTMLFromFragment, useEditor } from '@tiptap/react';
 import { DOMParser as ProseMirrorDOMParser } from '@tiptap/pm/model';
 import { EditorState, Plugin, PluginKey } from '@tiptap/pm/state';
-import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import { BulletList, OrderedList } from '@tiptap/extension-list';
 import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table';
@@ -231,15 +231,38 @@ const FolioOrderedList = OrderedList.extend({
 
 const FolioBulletList = BulletList.extend({ content: '(listItem | taskItem)+' });
 
-const MarkdownBreaks = Extension.create({
-  name: 'markdownBreaks',
+const MarkdownAttributes = Extension.create({
+  name: 'markdownAttributes',
   addGlobalAttributes: () => [{
+    types: ['image', 'link'],
+    attributes: {
+      reference: {
+        default: null,
+        parseHTML: (el) => el.getAttribute('data-markdown-reference'),
+        renderHTML: (attrs) => attrs.reference ? { 'data-markdown-reference': attrs.reference } : {},
+      },
+      referenceLabel: {
+        default: null,
+        parseHTML: (el) => el.getAttribute('data-reference-label'),
+        renderHTML: (attrs) => attrs.referenceLabel ? { 'data-reference-label': attrs.referenceLabel } : {},
+      },
+    },
+  }, {
     types: ['hardBreak'],
     attributes: {
       soft: {
         default: false,
         parseHTML: (element) => element.getAttribute('data-markdown-break') === 'soft',
         renderHTML: (attrs) => attrs.soft ? { 'data-markdown-break': 'soft' } : {},
+      },
+    },
+  }, {
+    types: ['codeBlock'],
+    attributes: {
+      fence: {
+        default: null,
+        parseHTML: (element) => element.getAttribute('data-markdown-fence'),
+        renderHTML: (attrs) => attrs.fence ? { 'data-markdown-fence': attrs.fence } : {},
       },
     },
   }],
@@ -284,6 +307,7 @@ export interface RichEditorPaneProps {
   onFindMatchCount?: (count: number) => void;
   onChangeEditorMode: (mode: EditorMode) => void;
   onChange: (tabId: string, next: string) => void;
+  getTabContent: (tabId: string) => string | undefined;
   onSaveImages?: (inputs: EditorImageInput[]) => Promise<SavedEditorImage[]>;
   onPickImages?: () => Promise<SavedEditorImage[]>;
   onClearDragOverlay?: () => void;
@@ -301,6 +325,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
   onFindMatchCount,
   onChangeEditorMode,
   onChange,
+  getTabContent,
   onSaveImages,
   onPickImages,
   onClearDragOverlay,
@@ -329,6 +354,42 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState('');
   const linkInputRef = useRef<HTMLInputElement>(null);
+
+  const insertImages = async (
+    view: EditorView,
+    save: () => Promise<SavedEditorImage[]>,
+    from: number,
+    to = from
+  ) => {
+    const owner = lastTabIdRef.current;
+    const saved = await save();
+    if (!saved.length) return;
+
+    // The same ProseMirror view hosts different documents as tabs change.
+    const active = !view.isDestroyed && owner === lastTabIdRef.current;
+    const target = active
+      ? { state: view.state, markdown: lastEmittedRef.current, frontmatter: frontmatterRef.current }
+      : tabEditorStateCache.get(owner);
+    if (!target || getTabContent(owner) !== target.markdown) return;
+
+    const { state, frontmatter } = target;
+    const images = saved.map((img) => state.schema.nodes.image.create({
+      src: toFolioFileUrl(img.absolutePath),
+      alt: img.alt,
+      origSrc: img.relativePath,
+    }));
+    const size = state.doc.content.size;
+    const tr = state.tr.replaceWith(Math.min(from, size), Math.min(to, size), images);
+    if (active) {
+      view.dispatch(tr.scrollIntoView());
+      view.focus();
+    } else {
+      const next = state.apply(tr);
+      const markdown = frontmatter + editorHtmlToMarkdown(getHTMLFromFragment(next.doc.content, next.schema));
+      tabEditorStateCache.set(owner, { state: next, markdown, frontmatter });
+      onChangeRef.current(owner, markdown);
+    }
+  };
 
   const editor = useEditor({
     extensions: [
@@ -363,7 +424,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
       MarkdownSourceInline,
       FolioOrderedList,
       FolioBulletList,
-      MarkdownBreaks,
+      MarkdownAttributes,
       Placeholder.configure({
         placeholder: () => placeholderRef.current,
       }),
@@ -381,26 +442,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
         const imageFiles = extractImageFilesFromDataTransfer(event.clipboardData);
         if (imageFiles.length === 0) return false;
         event.preventDefault();
-        const insertAt = view.state.selection.from;
-        void saveFn(imageFiles.map((file) => ({ file }))).then((saved) => {
-          if (saved.length === 0 || view.isDestroyed) return;
-          const imageType = view.state.schema.nodes.image;
-          if (!imageType) return;
-          const pos = Math.max(0, Math.min(insertAt, view.state.doc.content.size));
-          let tr = view.state.tr;
-          let cursor = pos;
-          for (const img of saved) {
-            const node = imageType.create({
-              src: toFolioFileUrl(img.absolutePath),
-              alt: img.alt,
-              origSrc: img.relativePath,
-            });
-            tr = tr.insert(cursor, node);
-            cursor += node.nodeSize;
-          }
-          view.dispatch(tr.scrollIntoView());
-          view.focus();
-        });
+        void insertImages(view, () => saveFn(imageFiles.map((file) => ({ file }))), view.state.selection.from);
         return true;
       },
       handleDrop: (view, event, _slice, moved) => {
@@ -416,25 +458,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
         onClearDragOverlayRef.current?.();
         const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
         const insertAt = coords ? coords.pos : view.state.selection.from;
-        void saveFn(imageFiles.map((file) => ({ file }))).then((saved) => {
-          if (saved.length === 0 || view.isDestroyed) return;
-          const imageType = view.state.schema.nodes.image;
-          if (!imageType) return;
-          const pos = Math.max(0, Math.min(insertAt, view.state.doc.content.size));
-          let tr = view.state.tr;
-          let cursor = pos;
-          for (const img of saved) {
-            const node = imageType.create({
-              src: toFolioFileUrl(img.absolutePath),
-              alt: img.alt,
-              origSrc: img.relativePath,
-            });
-            tr = tr.insert(cursor, node);
-            cursor += node.nodeSize;
-          }
-          view.dispatch(tr.scrollIntoView());
-          view.focus();
-        });
+        void insertImages(view, () => saveFn(imageFiles.map((file) => ({ file }))), insertAt);
         return true;
       },
     },
@@ -493,7 +517,8 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
     if (cached && cached.markdown === value) {
       frontmatterRef.current = cached.frontmatter;
       lastEmittedRef.current = cached.markdown;
-      editor.view.updateState(cached.state);
+      // Rebind keyboard shortcuts and view plugins to the mounted editor, keeping history.
+      editor.view.updateState(cached.state.reconfigure({ plugins: editor.state.plugins }));
       forceToolbarSync((v) => v + 1);
     }
     return () => {
@@ -570,7 +595,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
     if (tabId !== prevTabId && cached && cached.markdown === value) {
       frontmatterRef.current = cached.frontmatter;
       lastEmittedRef.current = cached.markdown;
-      editor.view.updateState(cached.state);
+      editor.view.updateState(cached.state.reconfigure({ plugins: editor.state.plugins }));
       editor.view.dispatch(
         editor.state.tr.setMeta(findHighlightKey, { query: findQuery, index: findIndex })
       );
@@ -624,7 +649,11 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
     if (!normalized) {
       editor.chain().focus().extendMarkRange('link').unsetLink().run();
     } else {
-      editor.chain().focus().extendMarkRange('link').setLink({ href: normalized }).run();
+      const link = editor.getAttributes('link');
+      const attrs = link.reference && link.href !== normalized
+        ? { href: normalized, reference: null, referenceLabel: null }
+        : { href: normalized };
+      editor.chain().focus().extendMarkRange('link').setLink(attrs).run();
     }
     setLinkOpen(false);
   };
@@ -728,19 +757,10 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
               type="button"
               className="editor-tool-btn"
               data-action="insert-image"
-              onClick={async () => {
+              onClick={() => {
                 if (!editor || editor.isDestroyed) return;
-                const saved = await onPickImages();
-                if (saved.length === 0 || editor.isDestroyed) return;
-                const nodes = saved.map((img) => ({
-                  type: 'image',
-                  attrs: {
-                    src: toFolioFileUrl(img.absolutePath),
-                    alt: img.alt,
-                    origSrc: img.relativePath,
-                  },
-                }));
-                editor.chain().focus().insertContent(nodes).run();
+                const { from, to } = editor.state.selection;
+                void insertImages(editor.view, onPickImages, from, to);
               }}
               title={msg.editor.insertImage}
             >

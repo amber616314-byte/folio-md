@@ -1,18 +1,20 @@
 const fs = require('fs');
 const path = require('path');
+const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
 
 function buildSnippet(lineText, matchIdx, queryLen) {
   const raw = lineText.replace(/\t/g, '  ');
   const trimmedLeading = raw.length - raw.trimStart().length;
   const clean = raw.trim();
-  const adjustedIdx = Math.max(0, matchIdx - trimmedLeading);
+  const adjustedIdx = Math.max(0, lineText.slice(0, matchIdx).replace(/\t/g, '  ').length - trimmedLeading);
+  const hitLength = lineText.slice(matchIdx, matchIdx + queryLen).replace(/\t/g, '  ').length;
   const maxLen = 96;
 
   if (clean.length <= maxLen) {
     return {
       snippet: clean,
       matchStart: Math.min(adjustedIdx, clean.length),
-      matchLength: Math.min(queryLen, Math.max(0, clean.length - adjustedIdx)),
+      matchLength: Math.min(hitLength, Math.max(0, clean.length - adjustedIdx)),
     };
   }
 
@@ -29,7 +31,7 @@ function buildSnippet(lineText, matchIdx, queryLen) {
   return {
     snippet: `${prefix}${slice}${suffix}`,
     matchStart: prefix.length + Math.max(0, adjustedIdx - start),
-    matchLength: Math.min(queryLen, Math.max(0, slice.length - Math.max(0, adjustedIdx - start))),
+    matchLength: Math.min(hitLength, Math.max(0, slice.length - Math.max(0, adjustedIdx - start))),
   };
 }
 
@@ -44,7 +46,7 @@ async function searchFolderContent(
     decodeFileBuffer,
     ignoredDirs,
     mdExtensions,
-    maxFiles = 300,
+    maxFiles = Infinity,
     maxMatchesPerFile = 8,
     maxTotalMatches = 120,
     maxFileBytes = 2 * 1024 * 1024,
@@ -65,14 +67,11 @@ async function searchFolderContent(
   let visitedDirs = 0;
   let truncated = false;
 
-  async function walk(dirPath, depth) {
-    if (
-      depth > 8 ||
-      totalMatches >= maxTotalMatches ||
-      scannedFiles >= maxFiles ||
-      visitedDirs >= maxVisitedDirs ||
-      Date.now() - startedAt > maxElapsedMs
-    ) {
+  const limitReached = () =>
+    totalMatches >= maxTotalMatches || scannedFiles >= maxFiles || Date.now() - startedAt > maxElapsedMs;
+
+  async function walk(dirPath) {
+    if (visitedDirs >= maxVisitedDirs || limitReached()) {
       truncated = true;
       return;
     }
@@ -82,42 +81,39 @@ async function searchFolderContent(
     try {
       entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
     } catch {
+      truncated = true;
       return;
     }
 
-    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    entries.sort((a, b) => collator.compare(a.name, b.name));
 
     for (const entry of entries) {
-      if (totalMatches >= maxTotalMatches || scannedFiles >= maxFiles) {
+      if (limitReached()) {
         truncated = true;
         break;
       }
-      if (entry.name.startsWith('.')) continue;
-
       const fullPath = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
-        if (ignoredDirs && ignoredDirs.has(entry.name)) continue;
-        await walk(fullPath, depth + 1);
+        if (entry.name.startsWith('.') || ignoredDirs?.has(entry.name)) continue;
+        await walk(fullPath);
       } else if (entry.isFile()) {
         const ext = path.extname(entry.name).toLowerCase();
         if (mdExtensions && !mdExtensions.has(ext)) continue;
 
         scannedFiles += 1;
-        let stat;
-        try {
-          stat = await fs.promises.stat(fullPath);
-        } catch {
-          continue;
-        }
-        if (stat.size > maxFileBytes) continue;
-
         let content;
         try {
+          const stat = await fs.promises.stat(fullPath);
+          if (stat.size > maxFileBytes) {
+            truncated = true;
+            continue;
+          }
           const buf = await fs.promises.readFile(fullPath);
           content = typeof decodeFileBuffer === 'function'
             ? decodeFileBuffer(buf).content
             : buf.toString('utf-8');
         } catch {
+          truncated = true;
           continue;
         }
 
@@ -130,6 +126,10 @@ async function searchFolderContent(
           const line = lines[lineIdx];
           const hitIdx = line.toLowerCase().indexOf(lowerQuery);
           if (hitIdx === -1) continue;
+          if (matches.length >= maxMatchesPerFile || totalMatches >= maxTotalMatches) {
+            truncated = true;
+            break;
+          }
           const { snippet, matchStart, matchLength } = buildSnippet(line, hitIdx, trimmed.length);
           matches.push({
             line: lineIdx,
@@ -138,10 +138,6 @@ async function searchFolderContent(
             matchLength,
           });
           totalMatches += 1;
-          if (matches.length >= maxMatchesPerFile || totalMatches >= maxTotalMatches) {
-            if (totalMatches >= maxTotalMatches) truncated = true;
-            break;
-          }
         }
 
         if (matches.length > 0) {
@@ -156,7 +152,7 @@ async function searchFolderContent(
     }
   }
 
-  await walk(folderPath, 0);
+  await walk(folderPath);
   return { ok: true, query: trimmed, files, totalMatches, truncated };
 }
 

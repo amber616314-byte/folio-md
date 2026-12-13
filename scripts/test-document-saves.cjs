@@ -8,9 +8,23 @@ function installFileFixture(dir) {
   const path = require('node:path');
   const fixture = window.saveFixture = { closePrompts: 0, closed: 0, holdWrite: false, writes: 0 };
   const fileInfo = (filePath) => ({ ok: true, filePath, dir, name: path.basename(filePath) });
+  const captureExport = (format) => async (html, name) => {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    fixture.exported = { format, name, heading: doc.querySelector('article h1')?.textContent };
+    return { ok: true };
+  };
   window.confirm = () => { fixture.closePrompts++; return false; };
   window.folioAPI = {
-    getInitialPath: async () => path.join(dir, 'A.md'),
+    getInitialPath: async () => {
+      const filePath = path.join(dir, 'A.md');
+      if (!new URLSearchParams(location.search).has('restore')) return filePath;
+      localStorage.setItem('folio-md-session-v1', JSON.stringify({ tabs: [{ filePath }], activeFilePath: filePath }));
+      fixture.holdRead = filePath;
+      return null;
+    },
+    exportHtml: captureExport('html'),
+    exportPdf: captureExport('pdf'),
+    exportPng: captureExport('png'),
     statPath: async () => ({ ok: true, isFile: true }),
     readFile: async (p) => {
       const content = await fs.readFile(p, 'utf8');
@@ -21,7 +35,19 @@ function installFileFixture(dir) {
       }
       return { ...fileInfo(p), content, encoding: 'utf-8' };
     },
-    writeFile: async (p, content) => {
+    writeFile: async (p, content, options) => {
+      if (fixture.recoveryAttempts) {
+        fixture.recoveryAttempts.push({ expectedExists: options.expectedExists, force: options.force });
+        try {
+          const diskContent = await fs.readFile(p, 'utf8');
+          if (options.expectedExists === false) {
+            return { ok: false, conflict: true, diskContent, diskEncoding: 'utf-8' };
+          }
+        } catch (error) {
+          if (error.code === 'ENOENT') return { ok: false, missingOnDisk: true };
+          throw error;
+        }
+      }
       if (fixture.holdWrite) {
         await new Promise((resolve) => { fixture.finishWrite = resolve; });
         fixture.holdWrite = false;
@@ -40,6 +66,7 @@ function installFileFixture(dir) {
     saveAsDialog: async () => fileInfo(path.join(dir, 'B.md')),
     openFileDialog: async () => [path.join(dir, 'B.md')],
     onRequestClose: (cb) => { fixture.close = cb; return () => {}; },
+    confirmMissingFile: () => new Promise((resolve) => { fixture.confirmRecreate = resolve; }),
     confirmUnsavedClose: async () => 'save',
     confirmClose: async () => { fixture.closed++; },
     onFileExternalChange: (cb) => { fixture.fileChanged = cb; return () => {}; },
@@ -207,6 +234,53 @@ module.exports = async function testDocumentSaves(url, tmpDir) {
     await headingIs('Typed during the watcher update');
     assert.match(await js('document.title'), /● B\.md/);
     console.log('PASS Disk checks and file watcher updates preserve pending rich text and flag external conflicts');
+
+    await js("document.querySelector('.conflict-actions button').click()");
+    await headingIs('Watcher update');
+    for (const format of ['html', 'pdf', 'png']) {
+      const text = 'Immediate export ' + format;
+      await js("saveFixture.exported = null; document.querySelector('[data-action=export-menu]').click()");
+      await until("Boolean(document.querySelector('.menu-item-hint'))");
+      await editHeading(text, `
+        Array.from(document.querySelectorAll('.menu-item-hint'))
+          .find(el => el.textContent === '.${format}').closest('button').click();
+      `);
+      await until("saveFixture.exported && !document.querySelector('[data-action=export-menu]').disabled");
+      assert.deepEqual(await js('saveFixture.exported'), { format, name: 'B', heading: text });
+    }
+    assert.equal(fs.readFileSync(b, 'utf8'), '# Watcher update\n');
+    console.log('PASS Immediate HTML, PDF and PNG exports capture pending edits before the editor debounce');
+
+    fs.unlinkSync(b);
+    const promptsBeforeRecreate = await js('saveFixture.closePrompts');
+    await editHeading('Local copy of B', 'saveFixture.recoveryAttempts = [];' + key('s'));
+    await until("typeof saveFixture.confirmRecreate === 'function'");
+    fs.writeFileSync(b, '# Restored B\n', { flag: 'wx' });
+    await js('saveFixture.confirmRecreate(true)');
+    await until(`saveFixture.closePrompts === ${promptsBeforeRecreate + 1} && Boolean(document.querySelector('.conflict-banner'))`);
+    assert.deepEqual(await js('saveFixture.recoveryAttempts'), [
+      { expectedExists: true, force: false },
+      { expectedExists: false, force: false },
+    ]);
+    assert.equal(fs.readFileSync(b, 'utf8'), '# Restored B\n');
+    await headingIs('Local copy of B');
+    assert.match(await js('document.title'), /● B\.md/);
+    console.log('PASS A declined overwrite preserves both the recovered file and the unsaved draft');
+
+    await win.loadURL(url + '/?lang=en&restore=1');
+    await until("typeof saveFixture.finishRead === 'function'");
+    await js(key('n'));
+    await headingIs('Untitled');
+    const pending = 'Draft typed during session restore';
+    await editHeading(pending, 'saveFixture.finishRead()');
+    await until("Array.from(document.querySelectorAll('.doc-tab')).some(el => el.textContent.trim() === 'A')");
+    assert.match(await js('document.title'), /● Untitled\.md/);
+    await headingIs(pending);
+    await js(selectTab('A'));
+    await headingIs('Draft A');
+    await js(selectTab('Untitled'));
+    await headingIs(pending);
+    console.log('PASS Delayed session restore leaves a new draft active and intact across tab switches');
   } finally {
     win.destroy();
   }

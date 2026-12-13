@@ -283,7 +283,7 @@
   padding: 0.14em 0.4em;
   border-radius: 5px;
   background: var(--bg-inline-code);
-  color: var(--text-heading);
+  color: var(--code-inline-text, var(--text-heading));
 }
 
 /* Code Plates — Integrated Quiet Header + Hover-Reveal Copy */
@@ -737,25 +737,26 @@
 /* Custom Theme Optional Syntax Token Overrides */
 [data-custom-theme] .md-body .hljs-keyword,
 [data-custom-theme] .md-body .hljs-selector-tag {
-  color: var(--hljs-keyword, inherit);
+  color: var(--hljs-keyword, var(--syn-keyword));
 }
-[data-custom-theme] .md-body .hljs-string,
+[data-custom-theme] .md-body .hljs-string {
+  color: var(--hljs-string, var(--syn-string));
+}
 [data-custom-theme] .md-body .hljs-attr {
-  color: var(--hljs-string, inherit);
+  color: var(--hljs-string, var(--syn-attr));
 }
 [data-custom-theme] .md-body .hljs-comment,
 [data-custom-theme] .md-body .hljs-quote {
-  color: var(--hljs-comment, inherit);
+  color: var(--hljs-comment, var(--syn-comment));
 }
 [data-custom-theme] .md-body .hljs-number,
 [data-custom-theme] .md-body .hljs-literal {
-  color: var(--hljs-number, inherit);
+  color: var(--hljs-number, var(--syn-number));
 }
-[data-custom-theme] .md-body .hljs-title,
-[data-custom-theme] .md-body .hljs-title\.function_ {
-  color: var(--hljs-function, inherit);
+[data-custom-theme] .md-body .hljs-title {
+  color: var(--hljs-function, var(--syn-title));
 }
 [data-custom-theme] .md-body .hljs-type,
 [data-custom-theme] .md-body .hljs-built_in {
-  color: var(--hljs-type, inherit);
+  color: var(--hljs-type, var(--syn-builtin));
 }

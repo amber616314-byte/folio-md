@@ -149,9 +149,9 @@ If you only provide `name`, `mode`, and 3 core colors (`bgCanvas`, `textPrimary`
 | `background.asset` | If `image`/`video` (optional for particles) | Forward-slash relative path inside `.folio-theme.zip` (e.g. `"assets/bg.webp"`). Image backgrounds may also use an inline base64 `data:image/*` URI (up to 4 MiB); video must be a bundled `.mp4` or `.webm` file. Can also layer a static backdrop beneath `"leaves"` / particle types. |
 | `background.position` | Optional | Anchor for image/video/backdrop: `"center"`, `"top"`, `"bottom"`, `"top-left"`, `"top-right"`, `"bottom-left"`, `"bottom-right"`. |
 | `background.colors` | Optional | Up to 4 safe CSS colors used by `aurora`, `gradient-mesh`, or particle presets. |
-| `background.opacity` | Optional | Background layer opacity (`0.04` to `1.0`). |
+| `background.opacity` | Optional | Background layer opacity from `0.04` to `1.0`. Defaults to `0.32` for images and video or `0.28` for other backgrounds. |
 | `background.blur` | Optional | Optional blur in px (`0` to `24`) for image/video layers. |
-| `background.veilOpacity` | Optional | Translucent paper veil behind reading prose (`0.2` to `0.98`); choose a value that keeps text legible. |
+| `background.veilOpacity` | Optional | Opacity of the paper layer behind the text, from `0.2` to `0.98`. Defaults to `0.86` for images and video or `0.9` for other backgrounds. Higher values hide more of the background. |
 | `background.speed` | Optional | Animation speed multiplier (`0.3` to `2.0`, default `1.0`). |
 
 ---

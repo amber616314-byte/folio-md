@@ -5,9 +5,14 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the package.json version from main after all builds pass
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -32,11 +37,12 @@ jobs:
       - name: Build Windows NSIS installer, Portable EXE, and Portable ZIP
         run: npx electron-builder --win nsis portable zip --publish never
 
-      - name: Upload Windows packages to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: electron-windows
+          if-no-files-found: error
+          compression-level: 0
+          path: |
             release/Folio-Setup-*.exe
             release/Folio-Setup-*.exe.blockmap
             release/Folio-Portable-*.exe
@@ -66,11 +72,79 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
         run: npx electron-builder --mac dmg --arm64 --x64 --publish never
 
-      - name: Upload macOS installers to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: electron-macos
+          if-no-files-found: error
+          compression-level: 0
+          path: |
             release/Folio-*-arm64.dmg
             release/Folio-*-x64.dmg
             release/Folio-*.dmg.blockmap
+
+  build-tauri:
+    name: Tauri for Windows (x64 Installer + Portable)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: rustup default stable
+      - run: npm run build:tauri -- -- --locked
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked
+      - name: Package installer and portable app
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $target = 'src-tauri/target/release'
+          New-Item -ItemType Directory -Path release -Force
+          Copy-Item "$target/bundle/nsis/Folio Tauri_${version}_x64-setup.exe" "release/Folio-Tauri-Setup-$version-x64.exe"
+          $files = @("$target/folio-tauri.exe")
+          if (Test-Path "$target/WebView2Loader.dll") { $files += "$target/WebView2Loader.dll" }
+          Compress-Archive -Path $files -DestinationPath "release/Folio-Tauri-$version-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tauri-windows
+          if-no-files-found: error
+          compression-level: 0
+          path: release/Folio-Tauri-*
+
+  publish:
+    needs: [build-windows, build-macos, build-tauri]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (inputs.publish && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Publish all packages together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Tag does not match package.json" >&2
+            exit 1
+          fi
+          notes="docs/releases/$tag.md"
+          if [[ -f "$notes" ]]; then
+            cp "$notes" notes.md
+          else
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" --jq .body > notes.md
+          fi
+          (cd packages && sha256sum "Folio-Setup-$version.exe" "Folio-Portable-$version.exe" "Folio-$version-win-x64.zip" \
+            "Folio-$version-arm64.dmg" "Folio-$version-x64.dmg" "Folio-Tauri-Setup-$version-x64.exe" "Folio-Tauri-$version-x64.zip") > checksums.txt
+          printf '\n\n### SHA-256\n\n```text\n' >> notes.md
+          cat checksums.txt >> notes.md
+          printf '```\n' >> notes.md
+          gh release create "$tag" packages/* --target "$GITHUB_SHA" --title "Folio $tag" --notes-file notes.md

@@ -987,7 +987,7 @@ async function runTests() {
     await evalJS(`(() => {
       const pm = document.querySelector('.rich-editor-prosemirror');
       pm.focus();
-      pm.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }));
+      pm.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ${process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'}: true, bubbles: true }));
     })()`);
     await sleep(200);
     const betaAfterUndo = await evalJS(`document.querySelector('.rich-editor-prosemirror')?.textContent || ''`);
@@ -1549,7 +1549,10 @@ async function runTests() {
     assert.ok(pngHtml.includes('data-export-png="true"'), 'PNG export HTML must include data-export-png marker');
     const pngHtmlPath = path.join(tmpDir, 'long-export-png.html');
     fs.writeFileSync(pngHtmlPath, pngHtml, 'utf-8');
-    const pngWin = new BrowserWindow({ show: false, width: 760, height: 900, useContentSize: true, webPreferences: { sandbox: false } });
+    const pngWin = new BrowserWindow({
+      show: false, width: 760, height: 900, useContentSize: true,
+      webPreferences: { sandbox: true, backgroundThrottling: false, offscreen: true },
+    });
     try {
       await pngWin.loadFile(pngHtmlPath);
       const pinBtnCount = await pngWin.webContents.executeJavaScript('document.querySelectorAll(".excerpt-pin-btn").length');

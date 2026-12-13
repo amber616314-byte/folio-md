@@ -14,6 +14,7 @@ interface StatusBarProps {
   onShowPinWindow?: () => void;
   tab: DocTab;
   isDirty: boolean;
+  watching: boolean;
   wordCount: number;
   charCount: number;
   readingMinutes: number;
@@ -31,6 +32,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onShowPinWindow,
   tab,
   isDirty,
+  watching,
   wordCount,
   readingMinutes,
   onRevealPath,
@@ -106,7 +108,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             title={msg.status.revealTooltip(tab.filePath)}
             onClick={() => onRevealPath(tab.filePath!)}
           >
-            <span className="status-dot-live" title={msg.status.liveWatchTooltip} />
+            {watching && <span className="status-dot-live" title={msg.status.liveWatchTooltip} />}
             {tab.filePath}
           </span>
         ) : (

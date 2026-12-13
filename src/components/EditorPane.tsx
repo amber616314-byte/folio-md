@@ -54,6 +54,7 @@ interface EditorPaneProps {
   onFindMatchCount?: (count: number) => void;
   onChangeEditorMode?: (mode: EditorMode) => void;
   onChange: (next: string) => void;
+  getTabContent: (tabId: string) => string | undefined;
   onScrollRatio?: (ratio: number) => void;
   onSaveImages?: (inputs: EditorImageInput[]) => Promise<SavedEditorImage[]>;
   onPickImages?: () => Promise<SavedEditorImage[]>;
@@ -113,6 +114,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onFindMatchCount,
   onChangeEditorMode,
   onChange,
+  getTabContent,
   onScrollRatio,
   onSaveImages,
   onPickImages,
@@ -146,8 +148,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     return entry;
   };
 
-  const commitChange = (nextText: string, selStart: number, selEnd: number, forceBoundary = false) => {
-    const entry = getOrInitHistory(normalizedValue);
+  const commitChange = (nextText: string, selStart: number, selEnd: number, forceBoundary = false, baseline = normalizedValue) => {
+    const entry = getOrInitHistory(baseline);
     const now = Date.now();
     const shouldCoalesce =
       !forceBoundary &&
@@ -330,7 +332,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   ) => {
     if (images.length === 0) return;
     const el = textareaRef.current;
-    const current = el ? el.value : normalizedValue;
+    const current = getTabContent(tabId)?.replace(/\r\n/g, '\n');
+    if (current === undefined || current !== (el?.value ?? normalizedValue)) return;
     const start = Math.max(
       0,
       Math.min(selStart ?? el?.selectionStart ?? current.length, current.length)
@@ -342,7 +345,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const snippet = images.map((img) => formatMarkdownImage(img.relativePath, img.alt)).join('\n');
     const next = current.slice(0, start) + snippet + current.slice(end);
     const nextPos = start + snippet.length;
-    commitChange(next, nextPos, nextPos, true);
+    commitChange(next, nextPos, nextPos, true, current);
     requestAnimationFrame(() => {
       const ta = textareaRef.current;
       if (ta) {

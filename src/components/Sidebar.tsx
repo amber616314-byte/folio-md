@@ -17,7 +17,7 @@ import {
 import { getMessages } from '../lib/i18n';
 import type {
   FileTreeNode,
-  FolderSearchFileResult,
+  FolderSearchResult,
   Language,
   RecentFile,
   SidebarTab,
@@ -138,9 +138,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
 }) => {
   const [filterText, setFilterText] = useState('');
   const [searchMode, setSearchMode] = useState<'files' | 'content'>('files');
-  const [contentSearching, setContentSearching] = useState(false);
-  const [contentResults, setContentResults] = useState<FolderSearchFileResult[]>([]);
-  const [contentTotalMatches, setContentTotalMatches] = useState(0);
+  const [contentResult, setContentResult] = useState<FolderSearchResult | null>(null);
   // Default all subfolders collapsed so huge workspaces (30k+ docs) stay tidy and render instantaneously
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
   const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
@@ -150,7 +148,6 @@ const SidebarInner: React.FC<SidebarProps> = ({
   const [treeViewportHeight, setTreeViewportHeight] = useState(640);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const sidebarBodyRef = useRef<HTMLDivElement>(null);
-  const searchSeqRef = useRef(0);
   const lastFocusTokenRef = useRef(0);
   const msg = getMessages(language);
 
@@ -189,40 +186,25 @@ const SidebarInner: React.FC<SidebarProps> = ({
   }, [searchFocusRequest]);
 
   useEffect(() => {
-    if (searchMode !== 'content' || !folderPath) {
-      setContentSearching(false);
-      setContentResults([]);
-      setContentTotalMatches(0);
-      return;
-    }
-    const q = filterText.trim();
-    if (!q) {
-      setContentSearching(false);
-      setContentResults([]);
-      setContentTotalMatches(0);
-      return;
-    }
-    const seq = ++searchSeqRef.current;
-    setContentSearching(true);
+    setContentResult(null);
+    const query = filterText.trim();
+    if (searchMode !== 'content' || !folderPath || !query) return;
+
+    let cancelled = false;
     const timer = window.setTimeout(async () => {
+      let result: FolderSearchResult | undefined;
       try {
-        const res = await window.folioAPI?.searchFolderContent?.(folderPath, q);
-        if (seq !== searchSeqRef.current) return;
-        if (res && res.ok) {
-          setContentResults(res.files);
-          setContentTotalMatches(res.totalMatches);
-        } else {
-          setContentResults([]);
-          setContentTotalMatches(0);
-        }
-      } finally {
-        if (seq === searchSeqRef.current) {
-          setContentSearching(false);
-        }
+        result = await window.folioAPI?.searchFolderContent?.(folderPath, query);
+      } catch (error) {
+        result = { ok: false, query, files: [], totalMatches: 0, error: String(error) };
+      }
+      if (!cancelled) {
+        setContentResult(result ?? { ok: false, query, files: [], totalMatches: 0 });
       }
     }, 200);
 
     return () => {
+      cancelled = true;
       window.clearTimeout(timer);
     };
   }, [searchMode, folderPath, filterText]);
@@ -586,14 +568,19 @@ const SidebarInner: React.FC<SidebarProps> = ({
           <div ref={sidebarBodyRef} className="sidebar-body" onScroll={handleTreeScroll}>
             {folderPath ? (
               searchMode === 'content' && filterText.trim() ? (
-                contentSearching ? (
-                  <div className="sidebar-empty">{msg.sidebar.searchingContent}</div>
-                ) : contentResults.length > 0 ? (
+                !contentResult ? (
+                  <div className="sidebar-empty" role="status">{msg.sidebar.searchingContent}</div>
+                ) : !contentResult.ok ? (
+                  <div className="sidebar-empty" role="alert" title={contentResult.error}>
+                    {msg.sidebar.contentSearchFailed}
+                  </div>
+                ) : contentResult.files.length > 0 ? (
                   <div className="sidebar-content-results">
-                    <div className="sidebar-content-summary">
-                      {msg.sidebar.contentMatchSummary(contentResults.length, contentTotalMatches)}
+                    <div className="sidebar-content-summary" role="status">
+                      {msg.sidebar.contentMatchSummary(contentResult.files.length, contentResult.totalMatches)}
+                      {contentResult.truncated && <div>{msg.sidebar.partialSearchResults}</div>}
                     </div>
-                    {contentResults.map((fileRes) => (
+                    {contentResult.files.map((fileRes) => (
                       <div key={fileRes.filePath} className="sidebar-match-group">
                         <button
                           type="button"
@@ -636,7 +623,9 @@ const SidebarInner: React.FC<SidebarProps> = ({
                     ))}
                   </div>
                 ) : (
-                  <div className="sidebar-empty">{msg.sidebar.noContentMatches}</div>
+                  <div className="sidebar-empty" role="status">
+                    {contentResult.truncated ? msg.sidebar.partialSearchEmpty : msg.sidebar.noContentMatches}
+                  </div>
                 )
               ) : visibleRows.length > 0 ? (
                 renderVirtualTree()

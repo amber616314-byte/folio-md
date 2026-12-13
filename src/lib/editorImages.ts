@@ -60,15 +60,11 @@ export function extractImageFilesFromDataTransfer(
 /**
  * Formats a Markdown image snippet, wrapping paths with spaces/parentheses in `<...>` per CommonMark.
  */
-export function formatMarkdownImage(relativePath: string, alt = ''): string {
-  const safeAlt = alt.replace(/[\r\n]+/g, ' ').replace(/\]/g, '\\]').trim();
+export function formatMarkdownImage(relativePath: string, alt = '', title?: string | null): string {
+  const safeAlt = alt.replace(/[\r\n]+/g, ' ').replace(/[\\[\]]/g, '\\$&').trim();
   const formattedSrc = /[\s()<>]/.test(relativePath) ? `<${relativePath}>` : relativePath;
-  return `![${safeAlt}](${formattedSrc})`;
+  const suffix = title ? ` "${title.replace(/["\\]/g, '\\$&')}"` : '';
+  return `![${safeAlt}](${formattedSrc}${suffix})`;
 }
 
-/**
- * Builds the local folio-file:// URL used inside TipTap WYSIWYG previews for immediate rendering.
- */
-export function toFolioFileUrl(absolutePath: string): string {
-  return `folio-file://local?path=${encodeURIComponent(absolutePath)}`;
-}
+export { toFolioFileUrl } from './mediaUrl';

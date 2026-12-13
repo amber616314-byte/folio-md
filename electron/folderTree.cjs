@@ -92,7 +92,8 @@ async function readInitialFolderTree(
   };
 
   async function walk(dirPath, depth) {
-    if (depth > maxDepth || isOverBudget()) return [];
+    if (depth > maxDepth) exceededBudget = true;
+    if (isOverBudget()) return [];
     scannedDirs += 1;
 
     let entries;

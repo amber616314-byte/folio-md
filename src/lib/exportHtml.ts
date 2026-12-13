@@ -127,8 +127,7 @@ async function ensureMermaidRendered(root: HTMLElement, exportTheme: ThemeId): P
  * Base64 data-URI inlining in standalone HTML export).
  */
 export async function buildStandaloneHtml(
-  previewElement: HTMLElement | null,
-  fallbackHtml: string,
+  renderedHtml: string,
   title: string,
   settings: AppSettings,
   forPdf: boolean,
@@ -152,13 +151,8 @@ export async function buildStandaloneHtml(
   const customThemeAttr =
     useCustom && customTheme ? ` data-custom-theme="${escapeHtml(customTheme.id)}"` : '';
 
-  let workingRoot: HTMLElement;
-  if (previewElement) {
-    workingRoot = previewElement.cloneNode(true) as HTMLElement;
-  } else {
-    workingRoot = document.createElement('article');
-    workingRoot.innerHTML = fallbackHtml;
-  }
+  const workingRoot = document.createElement('article');
+  workingRoot.innerHTML = renderedHtml;
 
   // Ensure task-list checkboxes carry clean checked attributes for static HTML / PDF rendering
   workingRoot.querySelectorAll<HTMLInputElement>('input.task-list-item-checkbox').forEach((cb) => {
@@ -346,8 +340,7 @@ export async function buildStandaloneHtml(
  * for high-DPI PNG long-image capture via Electron CDP.
  */
 export async function buildPngExportHtml(
-  previewElement: HTMLElement | null,
-  fallbackHtml: string,
+  renderedHtml: string,
   title: string,
   settings: AppSettings,
   customTheme: InstalledCustomTheme | null = null
@@ -362,13 +355,8 @@ export async function buildPngExportHtml(
   const customThemeCss = customTheme ? buildCustomThemeExportCss(customTheme) : '';
   const customThemeAttr = customTheme ? ` data-custom-theme="${escapeHtml(customTheme.id)}"` : '';
 
-  let workingRoot: HTMLElement;
-  if (previewElement) {
-    workingRoot = previewElement.cloneNode(true) as HTMLElement;
-  } else {
-    workingRoot = document.createElement('article');
-    workingRoot.innerHTML = fallbackHtml;
-  }
+  const workingRoot = document.createElement('article');
+  workingRoot.innerHTML = renderedHtml;
 
   workingRoot.querySelectorAll<HTMLInputElement>('input.task-list-item-checkbox').forEach((cb) => {
     const isChecked = cb.checked || cb.getAttribute('data-checked') === 'true' || cb.hasAttribute('checked');

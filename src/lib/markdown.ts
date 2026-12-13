@@ -7,6 +7,7 @@ import dockerfile from 'highlight.js/lib/languages/dockerfile';
 import katex from 'katex';
 import DOMPurify from 'dompurify';
 import { getMessages } from './i18n';
+import { toFolioFileUrl } from './mediaUrl';
 import type { Language, TocItem } from '../types';
 
 hljs.registerLanguage('powershell', powershell);
@@ -80,7 +81,7 @@ function resolveDocumentImages(root: ParentNode, dirPath: string): void {
     const hasDrive = /^[a-z]:(?:[/\\]|%5c)/i.test(src);
     if (hasScheme && !hasDrive) continue;
 
-    image.setAttribute('src', `folio-file://local?path=${encodeURIComponent(resolveLocalPath(dirPath, src))}`);
+    image.setAttribute('src', toFolioFileUrl(resolveLocalPath(dirPath, src)));
   }
 }
 

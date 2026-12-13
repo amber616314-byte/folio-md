@@ -12,9 +12,14 @@ const isPinWindow =
   typeof window !== 'undefined' &&
   new URLSearchParams(window.location.search).get('window') === 'pin';
 
-const RootComponent = isPinWindow
-  ? lazy(() => import('./components/PinBoardApp'))
-  : lazy(() => import('./components/App'));
+const RootComponent = lazy<React.FC>(async () => {
+  if ('__TAURI_INTERNALS__' in window) {
+    const { folioApi } = await import('./tauri');
+    window.folioAPI = folioApi;
+    document.documentElement.dataset.shell = 'tauri';
+  }
+  return isPinWindow ? import('./components/PinBoardApp') : import('./components/App');
+});
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

@@ -1,4 +1,5 @@
 import type { BuiltInThemeId, InstalledCustomTheme, Language, ThemeId } from '../types';
+import { toFolioFileUrl } from './mediaUrl';
 
 export const BUILT_IN_THEME_IDS: readonly BuiltInThemeId[] = [
   'claude-light',
@@ -29,7 +30,7 @@ export function getCustomThemeDisplayName(theme: InstalledCustomTheme, language:
 export function getCustomThemeAssetUrl(theme: InstalledCustomTheme | null | undefined): string | null {
   if (!theme?.background) return null;
   if (theme.resolvedAssetPath) {
-    return `folio-file://local?path=${encodeURIComponent(theme.resolvedAssetPath)}`;
+    return toFolioFileUrl(theme.resolvedAssetPath);
   }
   if (theme.background.asset && theme.background.asset.startsWith('data:image/')) {
     return theme.background.asset;
