@@ -144,15 +144,17 @@ module.exports = async function testDocumentSaves(url, tmpDir) {
     await js(selectTab('B'));
     await headingIs('Private B draft');
 
+    const writesBeforeQueuedSaves = await js('saveFixture.writes');
     await js("saveFixture.holdWrite = true;" + key('s'));
     await until("typeof saveFixture.finishWrite === 'function'");
     await editHeading('B typed during save');
     await js('saveFixture.finishWrite()');
     await until("!saveFixture.holdWrite && document.title.includes('●')");
     await headingIs('B typed during save');
-    // A second save waits for the first write to complete.
+    // The first acknowledgement may briefly clear the title before the
+    // pending rich edit is flushed. Verify both renames before reading disk.
     await js(key('s'));
-    await until("!document.title.includes('●')");
+    await until(`saveFixture.writes === ${writesBeforeQueuedSaves + 2} && !document.title.includes('●')`);
     assert.equal(fs.readFileSync(b, 'utf8').trim(), '# B typed during save');
 
     await js(selectTab('A'));

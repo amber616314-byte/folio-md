@@ -17,6 +17,7 @@ import {
   type EditorImageInput,
   type SavedEditorImage,
 } from '../lib/editorImages';
+import { useWorkspace } from '../lib/useWorkspace';
 import { renderMarkdown } from '../lib/markdown';
 import { getWelcomeMarkdown } from '../lib/welcomeDoc';
 import { TitleBar, type SettingsTabId } from './TitleBar';
@@ -32,7 +33,6 @@ import type {
   AppSettings,
   BuiltInThemeId,
   DocTab,
-  FileTreeNode,
   InstalledCustomTheme,
   PinBoardState,
   ReadingSession,
@@ -44,50 +44,6 @@ import type {
 } from '../types';
 
 const EMPTY_TOC: TocItem[] = [];
-
-function updateFolderNodeChildren(
-  nodes: FileTreeNode[],
-  targetKey: string,
-  children: FileTreeNode[]
-): FileTreeNode[] {
-  let changed = false;
-  const next = nodes.map((node) => {
-    if (node.type !== 'folder') return node;
-    const nodeKey = node.path.replace(/\\/g, '/').toLowerCase();
-    if (nodeKey === targetKey) {
-      changed = true;
-      return { ...node, loaded: true, children };
-    }
-    if (node.children && node.children.length > 0 && targetKey.startsWith(`${nodeKey}/`)) {
-      const updated = updateFolderNodeChildren(node.children, targetKey, children);
-      if (updated !== node.children) {
-        changed = true;
-        return { ...node, children: updated };
-      }
-    }
-    return node;
-  });
-  return changed ? next : nodes;
-}
-
-function mergeShallowRootTree(
-  prevTree: FileTreeNode[],
-  nextRoot: FileTreeNode[]
-): FileTreeNode[] {
-  if (prevTree.length === 0) return nextRoot;
-  const prevByPath = new Map<string, FileTreeNode>();
-  for (const node of prevTree) {
-    if (node.type === 'folder' && node.loaded && node.children) {
-      prevByPath.set(node.path.replace(/\\/g, '/').toLowerCase(), node);
-    }
-  }
-  if (prevByPath.size === 0) return nextRoot;
-  return nextRoot.map((node) => {
-    if (node.type !== 'folder' || node.loaded) return node;
-    const prev = prevByPath.get(node.path.replace(/\\/g, '/').toLowerCase());
-    return prev ? { ...node, loaded: true, children: prev.children } : node;
-  });
-}
 
 const RichEditorPane = lazy(() => import('./RichEditorPane'));
 
@@ -259,11 +215,6 @@ export const App: React.FC = () => {
     ];
   });
   const [activeTabId, setActiveTabId] = useState<string>('welcome-tab');
-
-  // Folder explorer state
-  const [folderPath, setFolderPath] = useState<string | null>(null);
-  const [folderName, setFolderName] = useState<string | null>(null);
-  const [folderTree, setFolderTree] = useState<FileTreeNode[]>([]);
 
   // Scroll state, TOC, find bar, drag overlay, export status, toasts
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
@@ -719,39 +670,22 @@ export const App: React.FC = () => {
     }
   }, [settings.language, pushToast, msg]);
 
-  const loadFolder = useCallback(
-    async (targetFolderPath: string) => {
-      if (!window.folioAPI) return;
-      const res = await window.folioAPI.readFolderTree(targetFolderPath);
-      if (res.ok && res.folderPath && res.tree) {
-        setFolderPath(res.folderPath);
-        setFolderName(res.name || res.folderPath);
-        setFolderTree(res.tree);
-        updateSettings({
-          lastFolderPath: res.folderPath,
-          showLeftSidebar: true,
-          leftSidebarTab: 'files',
-          focusMode: false,
-        });
-        window.folioAPI.watchFolder(res.folderPath, {
-          isLargeWorkspace: Boolean(res.isLargeWorkspace),
-        });
-        return true;
-      } else if (res.error) {
-        pushToast(res.error, true);
-      }
-    },
-    [updateSettings, pushToast]
-  );
-
-  const handleLoadFolderChildren = useCallback(async (dirPath: string) => {
-    if (!window.folioAPI?.readFolderChildren) return;
-    const res = await window.folioAPI.readFolderChildren(dirPath);
-    if (res.ok && res.children) {
-      const targetKey = normalizePathKey(dirPath);
-      setFolderTree((prev) => updateFolderNodeChildren(prev, targetKey, res.children!));
-    }
-  }, []);
+  const reportFolderError = useCallback((error: string) => {
+    pushToast(`${msg.sidebar.folderReadError} · ${error}`, true);
+  }, [msg, pushToast]);
+  const { workspace, open, changed, setFolderOpen, resetFilter, retry, collapse } = useWorkspace(reportFolderError);
+  const { path: folderPath, name: folderName, tree: folderTree } = workspace;
+  const loadFolder = useCallback(async (target: string | null) => {
+    const path = await open(target);
+    if (!path) return false;
+    updateSettings({
+      lastFolderPath: path,
+      showLeftSidebar: true,
+      leftSidebarTab: 'files',
+      focusMode: false,
+    });
+    return true;
+  }, [open, updateSettings]);
 
   const openFilePath = useCallback(
     async (filePath: string) => {
@@ -915,15 +849,7 @@ export const App: React.FC = () => {
 
       // 2. Restore last folder tree only when no explicit startup folder was requested
       if (mounted && !openedExplicitFolder && settings.lastFolderPath && settings.lastFolderPath !== initPath) {
-        const res = await window.folioAPI.readFolderTree(settings.lastFolderPath);
-        if (mounted && res.ok && res.folderPath && res.tree) {
-          setFolderPath(res.folderPath);
-          setFolderName(res.name || res.folderPath);
-          setFolderTree(res.tree);
-          window.folioAPI.watchFolder(res.folderPath, {
-            isLargeWorkspace: Boolean(res.isLargeWorkspace),
-          });
-        }
+        await open(settings.lastFolderPath, true);
       }
     })();
 
@@ -979,14 +905,7 @@ export const App: React.FC = () => {
       }
     );
 
-    const unsubFolder = window.folioAPI.onFolderChanged(({ folderPath: changedPath, tree, shallow }) => {
-      setFolderPath((curr) => {
-        if (curr && normalizePathKey(curr) === normalizePathKey(changedPath)) {
-          setFolderTree((prev) => (shallow ? mergeShallowRootTree(prev, tree) : tree));
-        }
-        return curr;
-      });
-    });
+    const unsubFolder = window.folioAPI.onFolderChanged(changed);
 
     const unsubOS = window.folioAPI.onOpenPathFromOS(async (targetPath) => {
       const st = await window.folioAPI?.statPath(targetPath);
@@ -1018,7 +937,7 @@ export const App: React.FC = () => {
       unsubOS();
       unsubJump?.();
     };
-  }, [loadFolder, openFilePath, handleInstallCustomThemePath]);
+  }, [loadFolder, openFilePath, handleInstallCustomThemePath, changed]);
 
   const persistSessionNow = useCallback(() => {
     if (!sessionRestoredRef.current) return;
@@ -1089,22 +1008,8 @@ export const App: React.FC = () => {
   }, [openFilePath]);
 
   const handleOpenFolderDialog = useCallback(async () => {
-    if (!window.folioAPI) return;
-    const res = await window.folioAPI.openFolderDialog();
-    if (!res) return;
-    setFolderPath(res.folderPath);
-    setFolderName(res.name);
-    setFolderTree(res.tree);
-    updateSettings({
-      lastFolderPath: res.folderPath,
-      showLeftSidebar: true,
-      leftSidebarTab: 'files',
-      focusMode: false,
-    });
-    window.folioAPI.watchFolder(res.folderPath, {
-      isLargeWorkspace: Boolean(res.isLargeWorkspace),
-    });
-  }, [updateSettings]);
+    await loadFolder(null);
+  }, [loadFolder]);
 
   const handleSelectSidebarTab = useCallback(
     (tab: SidebarTab) => updateSettings({ leftSidebarTab: tab }),
@@ -2015,7 +1920,14 @@ export const App: React.FC = () => {
           onOpenFolder={handleOpenFolderDialog}
           onNewBlankTab={handleNewBlankTab}
           onRefreshFolder={handleRefreshFolder}
-          onLoadFolderChildren={handleLoadFolderChildren}
+          folderError={workspace.error}
+          refreshId={workspace.refreshId}
+          expandedDirs={workspace.expanded}
+          filterOverrides={workspace.filterOverrides}
+          onSetFolderOpen={setFolderOpen}
+          onResetFilter={resetFilter}
+          onRetryFolder={retry}
+          onCollapseFolders={collapse}
           onOpenFilePath={openFilePath}
           onOpenSearchMatch={handleOpenSearchMatch}
           onRemoveRecentFile={handleRemoveRecentFile}

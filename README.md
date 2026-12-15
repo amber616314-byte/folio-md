@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/562fb90f-17a2-400f-8406-01e130229f8c
 
 **Folio** is a local-first Markdown reader and editor for Windows and macOS. Read, edit, and preview local files offline without an account. Checking for updates and loading remote content require a network connection.
 
-[**Download the latest release**](https://github.com/amber616314-byte/folio-md/releases/latest) · [Choose a package](#download-and-install) · [v1.5.0 release notes](./docs/releases/v1.5.0.md)
+[**Download the latest release**](https://github.com/amber616314-byte/folio-md/releases/latest) · [Choose a package](#download-and-install) · [v1.5.1 release notes](./docs/releases/v1.5.1.md)
 
 <p align="center">
   <img src="./docs/screenshots/en/hero-light.png" alt="Folio Editorial Reading Mode" width="100%" />
@@ -52,6 +52,7 @@ Click the **gear** in the upper-right corner or press `Ctrl+,`.
 
 - Drop a document or folder into Folio to open it. Folio watches the active document for changes on disk. On startup it restores up to 15 saved tabs and their reading positions, skipping missing files.
 - Use the sidebar to browse files, jump to headings, or search Markdown and TXT files across a folder. Search supports UTF-8, GBK, and GB18030. Select a result to jump to the matching passage or source line.
+- In a large folder, choose **Search filenames in all folders** to find files inside folders you haven’t expanded. Results include relative paths.
 - Open the **Command Palette** with `Ctrl+Shift+P` to switch documents, change themes, or run commands.
 - Pin a code block, table, equation, diagram, callout, or selection to **Desktop Reference**. Adjust the floating window’s opacity, collapse it to a strip, or use **Source** to return from a read-only snapshot to a saved document.
 - Paste, drop, or choose an image while editing. Folio saves the image beside the document under `assets/<document-name>/` and inserts a relative Markdown link. Move the `assets` folder with the document to keep those links working.

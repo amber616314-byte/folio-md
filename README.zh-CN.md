@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/2d5e17c1-1f58-48d8-9c45-6d31a0ffe6d8
 
 **Folio** 是一款本地优先的 Markdown 桌面阅读与编辑工具，支持 Windows 和 macOS。无需账号，离线时也能阅读、编辑和预览本地文档。检查更新和加载网络内容需要联网。
 
-[**下载最新版**](https://github.com/amber616314-byte/folio-md/releases/latest) · [选择安装包](#下载与安装) · [v1.5.0 更新日志](./docs/releases/v1.5.0.md)
+[**下载最新版**](https://github.com/amber616314-byte/folio-md/releases/latest) · [选择安装包](#下载与安装) · [v1.5.1 更新日志](./docs/releases/v1.5.1.md)
 
 <p align="center">
   <img src="./docs/screenshots/zh/hero-light.png" alt="Folio 暖白纸张阅读模式" width="100%" />
@@ -52,6 +52,7 @@ https://github.com/user-attachments/assets/2d5e17c1-1f58-48d8-9c45-6d31a0ffe6d8
 
 - 将文档或文件夹拖入窗口即可打开。Folio 会监听当前文档在磁盘上的变化。重启后可恢复最多 15 个已保存的文档标签页和阅读位置，自动跳过缺失文件。
 - 在侧边栏浏览目录、跳转到标题或全文搜索文件夹中的 Markdown 和 TXT 文档。搜索支持 UTF-8 和 GBK/GB18030 编码，点击结果可跳到对应段落或源码行。
+- 在大目录中，点击**搜索整个文件夹的文件名**，就能查找尚未展开的子目录中的文档。结果会显示相对路径。
 - 按 `Ctrl+Shift+P` 打开**命令面板**，切换文档、选择主题或执行命令。
 - 将代码块、表格、公式、图表、提示块或选中的文字放到**桌面参考窗**，可在其他窗口旁查看只读摘录、调整透明度或收起成窄栏。若来源文档已保存，点击「回到原文」即可跳转。
 - 编辑时可以粘贴、拖入或选择本地图片。Folio 会把图片保存到文档所在目录的 `assets/<文档名>/` 下，并插入相对路径。移动文档时请一并移动 `assets` 文件夹，以免图片链接失效。

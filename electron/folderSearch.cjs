@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { setImmediate: yieldToIPC } = require('node:timers/promises');
 const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
 
 function buildSnippet(lineText, matchIdx, queryLen) {
@@ -43,6 +44,8 @@ async function searchFolderContent(
   folderPath,
   query,
   {
+    mode = 'content',
+    signal,
     decodeFileBuffer,
     ignoredDirs,
     mdExtensions,
@@ -66,11 +69,22 @@ async function searchFolderContent(
   let scannedFiles = 0;
   let visitedDirs = 0;
   let truncated = false;
+  let rootError;
 
   const limitReached = () =>
     totalMatches >= maxTotalMatches || scannedFiles >= maxFiles || Date.now() - startedAt > maxElapsedMs;
 
+  function addFile(filePath, fileName, matches) {
+    files.push({
+      filePath,
+      fileName,
+      relPath: path.relative(folderPath, filePath).replace(/\\/g, '/'),
+      matches,
+    });
+  }
+
   async function walk(dirPath) {
+    if (signal?.aborted) return;
     if (visitedDirs >= maxVisitedDirs || limitReached()) {
       truncated = true;
       return;
@@ -80,14 +94,20 @@ async function searchFolderContent(
     let entries;
     try {
       entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
-    } catch {
-      truncated = true;
+    } catch (err) {
+      if (dirPath === folderPath) rootError = err;
+      else truncated = true;
       return;
     }
 
+    if (signal?.aborted) return;
     entries.sort((a, b) => collator.compare(a.name, b.name));
 
+    let examined = 0;
     for (const entry of entries) {
+      // Filename scans in very wide folders may otherwise perform no awaits.
+      if (signal && ++examined % 512 === 0) await yieldToIPC();
+      if (signal?.aborted) return;
       if (limitReached()) {
         truncated = true;
         break;
@@ -101,14 +121,24 @@ async function searchFolderContent(
         if (mdExtensions && !mdExtensions.has(ext)) continue;
 
         scannedFiles += 1;
+        if (mode === 'filename') {
+          if (entry.name.toLowerCase().includes(lowerQuery)) {
+            addFile(fullPath, entry.name, []);
+            totalMatches += 1;
+          }
+          continue;
+        }
+
         let content;
         try {
           const stat = await fs.promises.stat(fullPath);
+          if (signal?.aborted) return;
           if (stat.size > maxFileBytes) {
             truncated = true;
             continue;
           }
           const buf = await fs.promises.readFile(fullPath);
+          if (signal?.aborted) return;
           content = typeof decodeFileBuffer === 'function'
             ? decodeFileBuffer(buf).content
             : buf.toString('utf-8');
@@ -123,6 +153,10 @@ async function searchFolderContent(
         const lines = content.split(/\r?\n/);
         const matches = [];
         for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+          if (signal && lineIdx && lineIdx % 4096 === 0) {
+            await yieldToIPC();
+            if (signal.aborted) return;
+          }
           const line = lines[lineIdx];
           const hitIdx = line.toLowerCase().indexOf(lowerQuery);
           if (hitIdx === -1) continue;
@@ -140,22 +174,52 @@ async function searchFolderContent(
           totalMatches += 1;
         }
 
-        if (matches.length > 0) {
-          files.push({
-            filePath: fullPath,
-            fileName: entry.name,
-            relPath: path.relative(folderPath, fullPath).replace(/\\/g, '/'),
-            matches,
-          });
-        }
+        if (matches.length) addFile(fullPath, entry.name, matches);
       }
     }
   }
 
   await walk(folderPath);
+  if (signal?.aborted) {
+    return { ok: true, cancelled: true, query: trimmed, files: [], totalMatches: 0 };
+  }
+  if (rootError) {
+    return { ok: false, query: trimmed, files: [], totalMatches: 0, error: rootError.message };
+  }
   return { ok: true, query: trimmed, files, totalMatches, truncated };
+}
+
+// Scope cancellation to the requesting WebContents. Late cleanup from a
+// superseded search must never clear its successor's cancellation handle.
+const activeSearches = new WeakMap();
+
+async function startFolderSearch(sender, { folderPath, query, mode, requestId }, options) {
+  activeSearches.get(sender)?.abort();
+  const controller = new AbortController();
+  const abort = () => {
+    sender.removeListener('destroyed', abort);
+    controller.abort();
+  };
+  const active = { requestId, abort };
+  activeSearches.set(sender, active);
+  sender.once('destroyed', abort);
+  try {
+    return await searchFolderContent(folderPath, query, {
+      ...options, mode, signal: controller.signal,
+    });
+  } finally {
+    sender.removeListener('destroyed', abort);
+    if (activeSearches.get(sender) === active) activeSearches.delete(sender);
+  }
+}
+
+function cancelFolderSearch(sender, requestId) {
+  const active = activeSearches.get(sender);
+  if (active && active.requestId === requestId) active.abort();
 }
 
 module.exports = {
   searchFolderContent,
+  startFolderSearch,
+  cancelFolderSearch,
 };

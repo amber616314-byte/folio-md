@@ -162,6 +162,7 @@ export interface FolderSearchResult {
   files: FolderSearchFileResult[];
   totalMatches: number;
   truncated?: boolean;
+  cancelled?: boolean;
   error?: string;
 }
 
@@ -200,12 +201,21 @@ export interface ReadingSession {
   savedAt: number;
 }
 
+export interface FolderChange {
+  folderPath: string;
+  tree?: FileTreeNode[];
+  error?: string;
+  isLargeWorkspace?: boolean;
+  shallow?: boolean;
+}
+
 export interface FileTreeNode {
   name: string;
   path: string;
   type: 'folder' | 'file';
   ext?: string;
   loaded?: boolean;
+  error?: string;
   children?: FileTreeNode[];
 }
 
@@ -360,7 +370,12 @@ export interface FolioAPI {
     children?: FileTreeNode[];
     error?: string;
   }>;
-  searchFolderContent?: (folderPath: string, query: string) => Promise<FolderSearchResult>;
+  searchFolderContent?: (
+    folderPath: string,
+    query: string,
+    options?: { mode?: 'content' | 'filename'; requestId?: string }
+  ) => Promise<FolderSearchResult>;
+  cancelFolderSearch?: (requestId: string) => Promise<void>;
   statPath: (targetPath: string) => Promise<{
     ok: boolean;
     isDirectory?: boolean;
@@ -449,14 +464,7 @@ export interface FolioAPI {
       mtimeMs: number;
     }) => void
   ) => () => void;
-  onFolderChanged: (
-    cb: (payload: {
-      folderPath: string;
-      tree: FileTreeNode[];
-      isLargeWorkspace?: boolean;
-      shallow?: boolean;
-    }) => void
-  ) => () => void;
+  onFolderChanged: (cb: (payload: FolderChange) => void) => () => void;
   onOpenPathFromOS: (cb: (targetPath: string) => void) => () => void;
   onRequestClose?: (cb: () => void) => () => void;
 }

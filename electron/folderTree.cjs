@@ -5,8 +5,8 @@
  *
  * - Normal doc folders (within entry/dir/time budget): eagerly builds & prunes empty non-Markdown
  *   subfolders in a few milliseconds (`isLargeWorkspace: false`).
- * - Huge folders (e.g. 240 GB / 1.5M+ files / 30k+ Markdown): aborts recursive scan immediately
- *   once budget is reached (< ~80 ms) and returns shallow root nodes with `loaded: false`
+ * - Huge folders (e.g. 240 GB / 1.5M+ files / 30k+ Markdown): checks budgets between reads and
+ *   returns shallow root nodes with `loaded: false`
  *   (`isLargeWorkspace: true`), loading child folders lazily on demand via `readFolderLevel`.
  */
 
@@ -15,18 +15,7 @@ const path = require('path');
 
 const ZH_COLLATOR = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
 
-/**
- * Reads a single directory level (immediate subfolders + immediate Markdown/text files).
- * Subfolders are returned with `loaded: false` so huge directories open in < 10 ms.
- */
-async function readFolderLevel(dirPath, { ignoredDirs, mdExtensions } = {}) {
-  let entries;
-  try {
-    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
+function splitLevel(dirPath, entries, { ignoredDirs, mdExtensions }) {
   const folders = [];
   const files = [];
 
@@ -55,6 +44,13 @@ async function readFolderLevel(dirPath, { ignoredDirs, mdExtensions } = {}) {
 
   folders.sort((a, b) => ZH_COLLATOR.compare(a.name, b.name));
   files.sort((a, b) => ZH_COLLATOR.compare(a.name, b.name));
+  return { folders, files };
+}
+
+// A failed read must remain distinguishable from a genuinely empty directory.
+async function readFolderLevel(dirPath, options = {}) {
+  const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+  const { folders, files } = splitLevel(dirPath, entries, options);
   return [...folders, ...files];
 }
 
@@ -74,8 +70,11 @@ async function readInitialFolderTree(
   } = {}
 ) {
   const startedAt = Date.now();
-  let scannedEntries = 0;
-  let scannedDirs = 0;
+  const options = { ignoredDirs, mdExtensions };
+  const rootEntries = await fs.promises.readdir(rootPath, { withFileTypes: true });
+  const root = splitLevel(rootPath, rootEntries, options);
+  let scannedEntries = rootEntries.length;
+  let scannedDirs = 1;
   let exceededBudget = false;
 
   const isOverBudget = () => {
@@ -91,79 +90,42 @@ async function readInitialFolderTree(
     return false;
   };
 
-  async function walk(dirPath, depth) {
+  async function expand(folder, depth) {
     if (depth > maxDepth) exceededBudget = true;
-    if (isOverBudget()) return [];
     scannedDirs += 1;
-
+    if (isOverBudget()) return null;
     let entries;
     try {
-      entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
-    } catch {
-      return [];
+      entries = await fs.promises.readdir(folder.path, { withFileTypes: true });
+    } catch (err) {
+      // Keep the branch retryable without discarding readable siblings.
+      return { ...folder, error: err.message };
     }
-
     scannedEntries += entries.length;
+    if (isOverBudget()) return null;
+    const children = await walk(splitLevel(folder.path, entries, options), depth);
+    return children.length ? { ...folder, loaded: true, children } : null;
+  }
+
+  async function walk({ folders, files }, depth) {
     if (isOverBudget()) return [];
-
-    const folderEntries = [];
-    const files = [];
-
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        if (entry.name.startsWith('.')) continue;
-        if (ignoredDirs && ignoredDirs.has(entry.name)) continue;
-        folderEntries.push({ name: entry.name, fullPath: path.join(dirPath, entry.name) });
-      } else if (entry.isFile()) {
-        const ext = path.extname(entry.name).toLowerCase();
-        if (!mdExtensions || mdExtensions.has(ext)) {
-          files.push({
-            name: entry.name,
-            path: path.join(dirPath, entry.name),
-            type: 'file',
-            ext,
-          });
-        }
-      }
-    }
-
-    const folders = [];
-    // Sequential-batched traversal (concurrency 8) keeps FD usage bounded & checks budget promptly
+    const expanded = [];
     const BATCH = 8;
-    for (let i = 0; i < folderEntries.length; i += BATCH) {
+    for (let i = 0; i < folders.length; i += BATCH) {
+      const batch = folders.slice(i, i + BATCH);
+      const nodes = await Promise.all(batch.map(folder => expand(folder, depth + 1)));
       if (isOverBudget()) return [];
-      const slice = folderEntries.slice(i, i + BATCH);
-      const childrenList = await Promise.all(
-        slice.map(({ fullPath }) => walk(fullPath, depth + 1))
-      );
-      if (isOverBudget()) return [];
-      for (let j = 0; j < slice.length; j++) {
-        const children = childrenList[j];
-        if (children.length > 0) {
-          folders.push({
-            name: slice[j].name,
-            path: slice[j].fullPath,
-            type: 'folder',
-            loaded: true,
-            children,
-          });
-        }
-      }
+      expanded.push(...nodes.filter(Boolean));
     }
-
-    folders.sort((a, b) => ZH_COLLATOR.compare(a.name, b.name));
-    files.sort((a, b) => ZH_COLLATOR.compare(a.name, b.name));
-    return [...folders, ...files];
+    return [...expanded, ...files];
   }
 
-  const fullTree = await walk(rootPath, 0);
-  if (!exceededBudget) {
-    return { tree: fullTree, isLargeWorkspace: false };
-  }
-
-  // Budget exceeded -> instant shallow lazy root
-  const shallowRoot = await readFolderLevel(rootPath, { ignoredDirs, mdExtensions });
-  return { tree: shallowRoot, isLargeWorkspace: true };
+  // Only the current scan owns this snapshot. Expanded nodes are copies, so
+  // crossing a budget at any depth can reuse the untouched shallow root.
+  const tree = await walk(root, 0);
+  return exceededBudget
+    ? { tree: [...root.folders, ...root.files], isLargeWorkspace: true }
+    : { tree, isLargeWorkspace: false };
 }
 
 module.exports = {

@@ -41,10 +41,12 @@ pub fn watch(
     let watched = path.clone();
     // Observe the directory so that atomic file replacements keep triggering events.
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        if let Ok(ev) = event {
-            if !ev.kind.is_access() && (folder || ev.paths.contains(&watched)) {
-                let _ = sender.try_send(());
-            }
+        let changed = match event {
+            Ok(ev) => !ev.kind.is_access() && (folder || ev.paths.contains(&watched)),
+            Err(_) => folder, // Recheck the root if the watcher lost access.
+        };
+        if changed {
+            let _ = sender.try_send(());
         }
     })
     .map_err(|e| e.to_string())?;
@@ -70,8 +72,10 @@ pub fn watch(
                 let mut result = files::read_folder_tree(&path);
                 if result["ok"] == true {
                     result["shallow"] = result["isLargeWorkspace"].clone();
-                    let _ = app.emit_to("main", "folder-changed", result);
+                } else {
+                    result["folderPath"] = serde_json::Value::String(path.to_string());
                 }
+                let _ = app.emit_to("main", "folder-changed", result);
             } else {
                 let result = files::read_file(&path);
                 if result["ok"] == true {

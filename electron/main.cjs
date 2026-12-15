@@ -6,7 +6,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const { checkForUpdate, downloadUpdateAsset } = require('./updates.cjs');
-const { searchFolderContent } = require('./folderSearch.cjs');
+const { startFolderSearch, cancelFolderSearch } = require('./folderSearch.cjs');
 const { readFolderLevel, readInitialFolderTree } = require('./folderTree.cjs');
 const { isAllowedExportUrl, hardenExportHtmlForWindow } = require('./exportSecurity.cjs');
 const { saveImageAsset } = require('./imageStore.cjs');
@@ -102,6 +102,8 @@ const MAIN_STRINGS = {
     createFailed: '创建文件失败',
     openFolderTitle: '打开文档文件夹',
     folderNotFound: '文件夹不存在',
+    folderAccessDenied: '没有权限读取此文件夹',
+    folderReadFailed: '读取文件夹失败',
     exportHtmlTitle: '导出为独立 HTML',
     htmlFilter: 'HTML 网页',
     exportHtmlFailed: '导出 HTML 失败',
@@ -151,6 +153,8 @@ const MAIN_STRINGS = {
     createFailed: 'Failed to create file',
     openFolderTitle: 'Open Workspace Folder',
     folderNotFound: 'Folder does not exist',
+    folderAccessDenied: 'Permission denied when reading this folder',
+    folderReadFailed: 'Failed to read folder',
     exportHtmlTitle: 'Export Standalone HTML',
     htmlFilter: 'HTML Document',
     exportHtmlFailed: 'Failed to export HTML',
@@ -505,6 +509,13 @@ function extractPathFromArgv(argv) {
     }
   }
   return null;
+}
+
+function folderReadError(err) {
+  const t = getMainStrings();
+  if (err.code === 'ENOENT') return t.folderNotFound;
+  if (err.code === 'EACCES' || err.code === 'EPERM') return t.folderAccessDenied;
+  return err.message || t.folderReadFailed;
 }
 
 async function readFolderTreeWithMeta(dirPath) {
@@ -1306,18 +1317,25 @@ ipcMain.handle('folder:open-dialog', async () => {
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   const folderPath = result.filePaths[0];
-  const { tree, isLargeWorkspace } = await readFolderTreeWithMeta(folderPath);
-  return {
-    folderPath,
-    name: path.basename(folderPath),
-    tree,
-    isLargeWorkspace,
-  };
+  try {
+    const { tree, isLargeWorkspace } = await readFolderTreeWithMeta(folderPath);
+    return { folderPath, name: path.basename(folderPath), tree, isLargeWorkspace };
+  } catch (err) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      await dialog.showMessageBox(mainWindow, {
+        type: 'error',
+        title: t.openFolderTitle,
+        message: t.folderReadFailed,
+        detail: folderReadError(err),
+      });
+    }
+    return null;
+  }
 });
 
 ipcMain.handle('folder:read-tree', async (_event, folderPath) => {
   try {
-    if (!fs.existsSync(folderPath)) return { ok: false, error: getMainStrings().folderNotFound };
+    if (!folderPath) return { ok: false, error: getMainStrings().folderNotFound };
     const { tree, isLargeWorkspace } = await readFolderTreeWithMeta(folderPath);
     return {
       ok: true,
@@ -1327,22 +1345,20 @@ ipcMain.handle('folder:read-tree', async (_event, folderPath) => {
       isLargeWorkspace,
     };
   } catch (err) {
-    return { ok: false, error: err.message };
+    return { ok: false, error: folderReadError(err) };
   }
 });
 
 ipcMain.handle('folder:read-children', async (_event, dirPath) => {
   try {
-    if (!dirPath || !fs.existsSync(dirPath)) {
-      return { ok: false, error: getMainStrings().folderNotFound };
-    }
+    if (!dirPath) return { ok: false, error: getMainStrings().folderNotFound };
     const children = await readFolderLevel(dirPath, {
       ignoredDirs: IGNORED_DIRS,
       mdExtensions: MD_EXTENSIONS,
     });
     return { ok: true, dirPath, children };
   } catch (err) {
-    return { ok: false, error: err.message };
+    return { ok: false, error: folderReadError(err) };
   }
 });
 
@@ -1411,8 +1427,15 @@ ipcMain.handle('watch:folder', async (_event, folderPath, options) => {
   let timer = null;
   let refreshing = false;
   let pendingRefresh = false;
+  let watcher;
+  const notify = (payload) => {
+    if (folderWatcher === watcher && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('folder:changed', { folderPath, ...payload });
+    }
+  };
 
   const runRefresh = async () => {
+    if (folderWatcher !== watcher) return;
     if (refreshing) {
       pendingRefresh = true;
       return;
@@ -1426,20 +1449,20 @@ ipcMain.handle('watch:folder', async (_event, folderPath, options) => {
               mdExtensions: MD_EXTENSIONS,
             }),
             isLargeWorkspace: true,
-            shallow: true,
           }
         : await readFolderTreeWithMeta(folderPath);
-      if (mainWindow && !mainWindow.isDestroyed() && watchedFolderPath === folderPath) {
-        mainWindow.webContents.send('folder:changed', {
-          folderPath,
-          tree: payload.tree,
-          isLargeWorkspace: Boolean(payload.isLargeWorkspace),
-          shallow: Boolean(payload.shallow),
-        });
-      }
+      notify({
+        tree: payload.tree,
+        isLargeWorkspace: Boolean(payload.isLargeWorkspace),
+        shallow: Boolean(payload.isLargeWorkspace),
+      });
+    } catch (err) {
+      notify({ error: folderReadError(err) });
+      // Rewatch the new inode if a deleted workspace is later recreated.
+      if (err.code === 'ENOENT' && folderWatcher === watcher) stopFolderWatcher();
     } finally {
       refreshing = false;
-      if (pendingRefresh && watchedFolderPath === folderPath) {
+      if (pendingRefresh && folderWatcher === watcher) {
         pendingRefresh = false;
         timer = setTimeout(runRefresh, isLarge ? 1200 : 450);
       }
@@ -1447,9 +1470,22 @@ ipcMain.handle('watch:folder', async (_event, folderPath, options) => {
   };
 
   try {
-    folderWatcher = fs.watch(folderPath, { recursive: !isLarge }, () => {
+    watcher = fs.watch(folderPath, { recursive: !isLarge }, () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(runRefresh, isLarge ? 1200 : 450);
+    });
+    folderWatcher = watcher;
+    watcher.once('close', () => {
+      clearTimeout(timer);
+      if (folderWatcher === watcher) {
+        folderWatcher = null;
+        watchedFolderPath = null;
+      }
+    });
+    watcher.on('error', (err) => {
+      if (folderWatcher !== watcher) return;
+      notify({ error: folderReadError(err) });
+      stopFolderWatcher();
     });
     return true;
   } catch {
@@ -1628,8 +1664,10 @@ ipcMain.handle('theme:remove', (_event, id) => {
   return removeInstalledTheme(id, getThemesRootDir());
 });
 
-ipcMain.handle('folder:search-content', async (_event, { folderPath, query }) => {
-  return searchFolderContent(folderPath, query, {
+ipcMain.handle('folder:cancel-search', (event, requestId) => cancelFolderSearch(event.sender, requestId));
+
+ipcMain.handle('folder:search-content', (event, request) => {
+  return startFolderSearch(event.sender, request, {
     decodeFileBuffer,
     ignoredDirs: IGNORED_DIRS,
     mdExtensions: MD_EXTENSIONS,

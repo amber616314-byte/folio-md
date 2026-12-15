@@ -2053,6 +2053,40 @@ mark.folio-find-hit.current {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
+.sidebar-folder-notice {
+  margin: 0 10px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.sidebar-folder-notice button {
+  display: block;
+  background: transparent;
+  border: 0;
+  padding: 2px 0;
+  text-align: left;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.sidebar-folder-notice button:hover {
+  text-decoration: underline;
+}
+
+.tree-row-error span:last-child,
+.tree-error-marker {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.sidebar-match-path {
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
 .sidebar-content-results {
   display: flex;
   flex-direction: column;

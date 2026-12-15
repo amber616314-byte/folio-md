@@ -124,6 +124,14 @@ export interface Messages {
     collapseAllFolders: string;
     switchFolder: string;
     loadingFolder: string;
+    folderReadError: string;
+    retry: string;
+    loadedOnly: string;
+    noLoadedMatches: string;
+    searchAllNames: string;
+    filterLoaded: string;
+    searchingNames: string;
+    filenameCount: (count: number) => string;
     newFilePlaceholder: string;
     filterPlaceholder: string;
     contentSearchPlaceholder: string;
@@ -442,6 +450,14 @@ const ZH_CN: Messages = {
     collapseAllFolders: '全部折叠目录',
     switchFolder: '切换目录',
     loadingFolder: '正在读取…',
+    folderReadError: '无法读取目录',
+    retry: '重试',
+    loadedOnly: '仅筛选已加载的目录',
+    noLoadedMatches: '已加载的目录里没有匹配文件。',
+    searchAllNames: '搜索整个文件夹的文件名',
+    filterLoaded: '返回已加载目录',
+    searchingNames: '正在搜索文件名…',
+    filenameCount: (count) => `找到 ${count} 个文件`,
     newFilePlaceholder: '文件名，例如 notes.md',
     filterPlaceholder: '筛选文件名…',
     contentSearchPlaceholder: '搜索目录内全文内容…',
@@ -775,6 +791,14 @@ const EN: Messages = {
     collapseAllFolders: 'Collapse all folders',
     switchFolder: 'Switch folder',
     loadingFolder: 'Loading…',
+    folderReadError: 'Could not read folder',
+    retry: 'Retry',
+    loadedOnly: 'Filtering loaded folders only',
+    noLoadedMatches: 'No matching files in loaded folders.',
+    searchAllNames: 'Search filenames in all folders',
+    filterLoaded: 'Back to loaded folders',
+    searchingNames: 'Searching filenames…',
+    filenameCount: (count) => `${count} matching ${count === 1 ? 'file' : 'files'}`,
     newFilePlaceholder: 'File name, e.g. notes.md',
     filterPlaceholder: 'Filter files…',
     contentSearchPlaceholder: 'Search full text in folder…',

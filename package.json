@@ -1,7 +1,7 @@
 {
   "name": "folio-md",
   "productName": "Folio",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Local-first, paper-inspired desktop Markdown reader & editor",
   "license": "MIT",
   "author": "amber616314-byte",
@@ -20,7 +20,8 @@
     "build:web": "vite build",
     "typecheck": "tsc --noEmit",
     "test:theme-schema": "node --test scripts/test-theme-schema.cjs",
-    "test": "npm run test:theme-schema && npm run typecheck && npm run build:web && node scripts/test-regression.mjs",
+    "test:workspace": "node --test scripts/test-folder-tree.cjs scripts/test-folder-search.cjs",
+    "test": "npm run test:theme-schema && npm run test:workspace && npm run typecheck && npm run build:web && node scripts/test-regression.mjs",
     "start": "npm run build:web && electron .",
     "pack:win": "npm run build:web && electron-builder --win dir",
     "dist:win": "npm run build:web && electron-builder --win portable zip",

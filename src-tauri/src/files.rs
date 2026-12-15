@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -268,9 +269,17 @@ impl Entry {
 }
 
 fn list(dir: &Path) -> io::Result<(Vec<Entry>, usize)> {
+    list_until(dir, || false)
+}
+
+fn list_until(dir: &Path, stop: impl Fn() -> bool) -> io::Result<(Vec<Entry>, usize)> {
     let mut entries = Vec::new();
     let mut scanned = 0;
     for item in fs::read_dir(dir)? {
+        // Avoid enumerating an entire wide directory for an obsolete search.
+        if scanned % 64 == 0 && stop() {
+            return Err(ErrorKind::Interrupted.into());
+        }
         let item = item?;
         scanned += 1;
         let kind = item.file_type()?;
@@ -297,23 +306,32 @@ struct Scan {
 }
 
 impl Scan {
+    fn over_budget(&self) -> bool {
+        self.entries > 2000 || self.dirs > 180 || self.started.elapsed() > Duration::from_millis(90)
+    }
+
     fn visit(&mut self, nodes: &[Entry], depth: usize) -> Option<Vec<Value>> {
-        if depth > 12
-            || self.entries > 2000
-            || self.dirs > 180
-            || self.started.elapsed() > Duration::from_millis(90)
-        {
+        if depth > 12 || self.over_budget() {
             return None;
         }
         let mut tree = Vec::new();
         for entry in nodes {
             let mut node = entry.node();
             if entry.folder {
-                let Ok((children, count)) = list(&entry.path) else {
-                    continue;
+                self.dirs += 1;
+                if self.over_budget() {
+                    return None;
+                }
+                let (children, count) = match list(&entry.path) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        // Keep the path retryable. A failed read is not an empty directory.
+                        node["error"] = Value::String(error.to_string());
+                        tree.push(node);
+                        continue;
+                    }
                 };
                 self.entries += count;
-                self.dirs += 1;
                 let branch = self.visit(&children, depth + 1)?;
                 if branch.is_empty() {
                     continue;
@@ -377,8 +395,37 @@ fn snippet(line: &str, line_idx: usize, hit: regex::Match<'_>) -> Value {
     })
 }
 
-pub fn search_folder_content(folder_path: &str, query: &str) -> Value {
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    #[default]
+    Content,
+    Filename,
+}
+
+pub fn search_folder(
+    folder_path: &str,
+    query: &str,
+    mode: SearchMode,
+    cancelled: &AtomicBool,
+) -> Value {
+    search_with_reader(folder_path, query, mode, cancelled, |path| fs::read(path))
+}
+
+fn search_with_reader(
+    folder_path: &str,
+    query: &str,
+    mode: SearchMode,
+    cancelled: &AtomicBool,
+    mut read: impl FnMut(&Path) -> io::Result<Vec<u8>>,
+) -> Value {
     let query = query.trim();
+    let stopped = || cancelled.load(Ordering::Relaxed);
+    let cancelled_result =
+        || json!({ "ok": true, "cancelled": true, "query": query, "files": [], "totalMatches": 0 });
+    if stopped() {
+        return cancelled_result();
+    }
     if query.is_empty() || folder_path.is_empty() {
         return json!({ "ok": true, "query": query, "files": [], "totalMatches": 0, "truncated": false });
     }
@@ -398,12 +445,23 @@ pub fn search_folder_content(folder_path: &str, query: &str) -> Value {
     let mut truncated = false;
     let done = |count| count >= 120 || started.elapsed() > Duration::from_secs(3);
     while let Some(dir) = pending.pop() {
+        if stopped() {
+            return cancelled_result();
+        }
         if visited >= 1500 || done(total) {
             truncated = true;
             break;
         }
         visited += 1;
-        let entries = match list(&dir) {
+        let listed = list_until(&dir, || stopped() || done(total));
+        if stopped() {
+            return cancelled_result();
+        }
+        if done(total) {
+            truncated = true;
+            break;
+        }
+        let entries = match listed {
             Ok((entries, _)) => entries,
             Err(e) if dir == root => return failure(e),
             Err(_) => {
@@ -412,6 +470,9 @@ pub fn search_folder_content(folder_path: &str, query: &str) -> Value {
             }
         };
         for item in entries {
+            if stopped() {
+                return cancelled_result();
+            }
             if done(total) {
                 truncated = true;
                 break;
@@ -420,35 +481,56 @@ pub fn search_folder_content(folder_path: &str, query: &str) -> Value {
                 pending.push(item.path);
                 continue;
             }
-            let bytes = match fs::metadata(&item.path) {
-                Ok(meta) if meta.len() <= 2 * 1024 * 1024 => fs::read(&item.path).ok(),
-                _ => None,
-            };
-            let Some(bytes) = bytes else {
-                truncated = true;
-                continue;
-            };
-            let (content, _, _) = decode(&bytes);
             let mut matches = Vec::new();
-            for (idx, line) in content.lines().enumerate() {
-                let Some(hit) = pattern.find(line) else {
+            if matches!(mode, SearchMode::Filename) {
+                if !pattern.is_match(&item.name) {
+                    continue;
+                }
+                total += 1;
+            } else {
+                if !fs::metadata(&item.path).is_ok_and(|meta| meta.len() <= 2 * 1024 * 1024) {
+                    truncated = true;
+                    continue;
+                }
+                if stopped() {
+                    return cancelled_result();
+                }
+                let bytes = read(&item.path);
+                if stopped() {
+                    return cancelled_result();
+                }
+                let Ok(bytes) = bytes else {
+                    truncated = true;
                     continue;
                 };
-                if matches.len() >= 8 || total >= 120 {
-                    truncated = true;
-                    break;
+                let (content, _, _) = decode(&bytes);
+                for (idx, line) in content.lines().enumerate() {
+                    if idx % 64 == 0 && stopped() {
+                        return cancelled_result();
+                    }
+                    let Some(hit) = pattern.find(line) else {
+                        continue;
+                    };
+                    if matches.len() >= 8 || total >= 120 {
+                        truncated = true;
+                        break;
+                    }
+                    matches.push(snippet(line, idx, hit));
+                    total += 1;
                 }
-                matches.push(snippet(line, idx, hit));
-                total += 1;
+                if matches.is_empty() {
+                    continue;
+                }
             }
-            if !matches.is_empty() {
-                let relative = item.path.strip_prefix(root).unwrap_or(&item.path);
-                files.push(json!({
-                    "filePath": item.path, "fileName": item.name, "matches": matches,
-                    "relPath": relative.to_string_lossy().replace('\\', "/"),
-                }));
-            }
+            let relative = item.path.strip_prefix(root).unwrap_or(&item.path);
+            files.push(json!({
+                "filePath": item.path, "fileName": item.name, "matches": matches,
+                "relPath": relative.to_string_lossy().replace('\\', "/"),
+            }));
         }
+    }
+    if stopped() {
+        return cancelled_result();
     }
     json!({ "ok": true, "query": query, "files": files, "totalMatches": total, "truncated": truncated })
 }
@@ -526,6 +608,113 @@ mod tests {
     }
 
     #[test]
+    fn vanished_directory_remains_retryable_without_hiding_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_str().unwrap();
+        assert_eq!(read_folder_tree(dir)["tree"], json!([]));
+        let gone = root.path().join("gone");
+        fs::create_dir(&gone).unwrap();
+        fs::write(root.path().join("visible.md"), "ok").unwrap();
+        let (entries, count) = list(root.path()).unwrap();
+        fs::remove_dir(&gone).unwrap();
+
+        let mut scan = Scan {
+            started: Instant::now(),
+            entries: count,
+            dirs: 1,
+        };
+        let tree = scan.visit(&entries, 0).unwrap();
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0]["name"], "gone");
+        assert_eq!(tree[0]["loaded"], false);
+        assert!(tree[0]["error"].is_string());
+        assert!(tree[0].get("children").is_none());
+        assert_eq!(tree[1]["name"], "visible.md");
+
+        let path = gone.to_str().unwrap();
+        assert_eq!(read_folder_tree(path)["ok"], false);
+        assert_eq!(read_folder_children(path)["ok"], false);
+        fs::create_dir(&gone).unwrap();
+        fs::write(gone.join("restored.md"), "ok").unwrap();
+        assert_eq!(
+            read_folder_children(path)["children"][0]["name"],
+            "restored.md"
+        );
+    }
+
+    #[test]
+    fn filename_search_is_recursive_literal_and_never_reads_content() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_str().unwrap();
+        for folder in ["A", "B", ".private", "node_modules"] {
+            let path = root.path().join(folder);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("[笔记].MD"), "other").unwrap();
+            fs::write(path.join("[笔记].json"), "other").unwrap();
+        }
+        fs::write(root.path().join("body.md"), "[笔记].md").unwrap();
+        let result = search_with_reader(
+            dir,
+            " [笔记].md ",
+            SearchMode::Filename,
+            &AtomicBool::new(false),
+            |_| panic!("filename mode must not read file contents"),
+        );
+        assert_eq!(result["truncated"], false);
+        assert_eq!(result["totalMatches"], 2);
+        let mut paths = Vec::new();
+        for file in result["files"].as_array().unwrap() {
+            assert_eq!(file["matches"], json!([]));
+            assert_eq!(file["fileName"], "[笔记].MD");
+            paths.push(file["relPath"].as_str().unwrap());
+        }
+        paths.sort_unstable();
+        assert_eq!(paths, ["A/[笔记].MD", "B/[笔记].MD"]);
+    }
+
+    #[test]
+    fn filename_results_keep_limits_and_root_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_str().unwrap();
+        for i in 0..121 {
+            fs::write(root.path().join(format!("file-{i}.md")), "").unwrap();
+        }
+        let run = || search_folder(dir, "file-", SearchMode::Filename, &AtomicBool::new(false));
+        let result = run();
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["totalMatches"], 120);
+        fs::remove_dir_all(root.path()).unwrap();
+        assert_eq!(run()["ok"], false);
+    }
+
+    #[test]
+    fn cancellation_after_inflight_read_stops_further_io_and_discards_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_str().unwrap();
+        for name in ["a.md", "b.md", "c.md"] {
+            fs::write(root.path().join(name), "token").unwrap();
+        }
+        let cancelled = AtomicBool::new(false);
+        let mut reads = 0;
+        let result = search_with_reader(dir, "token", SearchMode::Content, &cancelled, |path| {
+            reads += 1;
+            if reads == 2 {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            fs::read(path)
+        });
+        assert_eq!(reads, 2);
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["cancelled"], true);
+        assert_eq!(result["totalMatches"], 0);
+        assert_eq!(result["files"], json!([]));
+        for mode in [SearchMode::Content, SearchMode::Filename] {
+            let result = search_with_reader(dir, "token", mode, &cancelled, |_| unreachable!());
+            assert_eq!(result["cancelled"], true);
+        }
+    }
+
+    #[test]
     fn deep_directories_and_partial_search_results() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().to_str().unwrap();
@@ -542,12 +731,12 @@ mod tests {
         for i in 0..300 {
             fs::write(root.path().join(format!("{i}.md")), "plain").unwrap();
         }
-        let matches = search_folder_content(dir, "token");
+        let matches = search_folder(dir, "token", SearchMode::default(), &AtomicBool::new(false));
         assert_eq!(matches["truncated"], false);
         assert_eq!(matches["totalMatches"], 8);
         assert_eq!(matches["files"][0]["matches"][0]["matchStart"], 5);
         fs::write(nested.join("note.md"), "Token\n".repeat(9)).unwrap();
-        let partial = search_folder_content(dir, "token");
+        let partial = search_folder(dir, "token", SearchMode::default(), &AtomicBool::new(false));
         assert_eq!(partial["totalMatches"], 8);
         assert_eq!(partial["truncated"], true);
     }

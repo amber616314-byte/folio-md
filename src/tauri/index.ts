@@ -97,7 +97,10 @@ export const folioApi: FolioAPI = {
   },
   readFolderTree: (folderPath) => request('tree', { folderPath }),
   readFolderChildren: (dirPath) => request('children', { dirPath }),
-  searchFolderContent: (folderPath, query) => request('search', { folderPath, query }),
+  searchFolderContent: (folderPath, query, options) => request('search', { folderPath, query, ...options }),
+  async cancelFolderSearch(requestId) {
+    await request<boolean>('cancelSearch', { requestId });
+  },
   watchFile: (path) => invoke('watch', { path, folder: false, large: false }),
   watchFolder: (path, options) =>
     invoke<boolean>('watch', { path, folder: true, large: Boolean(options?.isLargeWorkspace) }).catch(() => false),

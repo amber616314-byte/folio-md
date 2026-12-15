@@ -4,6 +4,7 @@ mod assets;
 mod commands;
 mod export;
 mod files;
+mod searches;
 mod watch;
 
 use tauri::{Emitter, Manager};
@@ -40,6 +41,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(watch::Watches::default())
+        .manage(searches::Searches::default())
         .register_asynchronous_uri_scheme_protocol("folio-file", |_, request, responder| {
             tauri::async_runtime::spawn_blocking(move || {
                 responder.respond(commands::media(request.uri().query().unwrap_or_default()));
@@ -60,9 +62,14 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
-                if let Some(pin) = window.get_webview_window("pin") {
-                    let _ = pin.destroy();
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                window
+                    .state::<searches::Searches>()
+                    .cancel(window.label(), None);
+                if window.label() == "main" {
+                    if let Some(pin) = window.get_webview_window("pin") {
+                        let _ = pin.destroy();
+                    }
                 }
             }
         })

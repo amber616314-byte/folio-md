@@ -22,8 +22,11 @@ contextBridge.exposeInMainWorld('folioAPI', {
   openFolderDialog: () => ipcRenderer.invoke('folder:open-dialog'),
   readFolderTree: (folderPath) => ipcRenderer.invoke('folder:read-tree', folderPath),
   readFolderChildren: (dirPath) => ipcRenderer.invoke('folder:read-children', dirPath),
-  searchFolderContent: (folderPath, query) =>
-    ipcRenderer.invoke('folder:search-content', { folderPath, query }),
+  searchFolderContent: (folderPath, query, options) =>
+    ipcRenderer.invoke('folder:search-content', {
+      folderPath, query, mode: options?.mode, requestId: options?.requestId,
+    }),
+  cancelFolderSearch: (requestId) => ipcRenderer.invoke('folder:cancel-search', requestId),
   statPath: (targetPath) => ipcRenderer.invoke('path:stat', targetPath),
 
   // Watchers

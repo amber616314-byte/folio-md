@@ -2485,6 +2485,9 @@ async function runTests() {
     assert.equal(afterCollapseAll.collapseBtnDisabled, true, 'Collapse All must disable after collapsing all');
     console.log('PASS [36/36] Large folder lazy loading, virtualized sidebar (<80 DOM rows for 5,100 items) & Collapse All verified');
 
+    const workspaceUI = require('./test-workspace-ui.cjs');
+    console.log(await evalJS(`(${workspaceUI.toString()})()`));
+
     await require('./test-rich-roundtrip.cjs')(evalJS, sleep);
     await require('./test-preview-cases.cjs')({ win, tmpDir, inlineLocalImagesInHtml });
     await require('./test-document-saves.cjs')(url, tmpDir);

@@ -1,4 +1,4 @@
-use crate::files;
+use crate::{files, searches::Searches};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
@@ -33,34 +33,66 @@ pub enum DocumentRequest {
     Search {
         folder_path: String,
         query: String,
+        #[serde(default)]
+        mode: files::SearchMode,
+        request_id: Option<String>,
+    },
+    CancelSearch {
+        request_id: String,
     },
     Stat {
         target_path: String,
     },
 }
 
+async fn blocking(task: impl FnOnce() -> Value + Send + 'static) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
-pub async fn document(request: DocumentRequest) -> Result<Value, String> {
+pub async fn document(
+    window: tauri::WebviewWindow,
+    searches: tauri::State<'_, Searches>,
+    request: DocumentRequest,
+) -> Result<Value, String> {
     use DocumentRequest::*;
-    tauri::async_runtime::spawn_blocking(move || match request {
-        Read { file_path } => files::read_file(&file_path),
+    match request {
+        Read { file_path } => blocking(move || files::read_file(&file_path)).await,
         Write {
             file_path,
             content,
             options,
-        } => files::write_file(&file_path, &content, &options),
+        } => blocking(move || files::write_file(&file_path, &content, &options)).await,
         Create {
             folder_path,
             file_name,
             initial_content,
-        } => files::create_file_in_folder(&folder_path, &file_name, initial_content.as_deref()),
-        Tree { folder_path } => files::read_folder_tree(&folder_path),
-        Children { dir_path } => files::read_folder_children(&dir_path),
-        Search { folder_path, query } => files::search_folder_content(&folder_path, &query),
-        Stat { target_path } => files::stat_path(&target_path),
-    })
-    .await
-    .map_err(|e| e.to_string())
+        } => {
+            blocking(move || {
+                files::create_file_in_folder(&folder_path, &file_name, initial_content.as_deref())
+            })
+            .await
+        }
+        Tree { folder_path } => blocking(move || files::read_folder_tree(&folder_path)).await,
+        Children { dir_path } => blocking(move || files::read_folder_children(&dir_path)).await,
+        Search {
+            folder_path,
+            query,
+            mode,
+            request_id,
+        } => {
+            // Register before queuing blocking I/O. Cancellation itself never queues behind it.
+            let job = searches.start(window.label(), request_id);
+            let flag = job.cancelled.clone();
+            blocking(move || files::search_folder(&folder_path, &query, mode, &flag)).await
+        }
+        CancelSearch { request_id } => Ok(Value::Bool(
+            searches.cancel(window.label(), Some(&request_id)),
+        )),
+        Stat { target_path } => blocking(move || files::stat_path(&target_path)).await,
+    }
 }
 
 fn media_type(path: &Path) -> Option<&'static str> {
@@ -118,4 +150,35 @@ pub fn media(query: &str) -> tauri::http::Response<Vec<u8>> {
         }
     }
     response.status(404).body(Vec::new()).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn search_requests_accept_legacy_and_cancellable_payloads() {
+        let decode = |value| serde_json::from_value::<DocumentRequest>(value).unwrap();
+        let legacy = decode(json!({"operation": "search", "folderPath": "x", "query": "y"}));
+        assert!(matches!(
+            legacy,
+            DocumentRequest::Search {
+                mode: files::SearchMode::Content,
+                request_id: None,
+                ..
+            }
+        ));
+        let filename = decode(json!({
+            "operation": "search", "folderPath": "x", "query": "y",
+            "mode": "filename", "requestId": "r1"
+        }));
+        assert!(matches!(filename, DocumentRequest::Search {
+            mode: files::SearchMode::Filename, request_id: Some(id), ..
+        } if id == "r1"));
+        let cancel = decode(json!({"operation": "cancelSearch", "requestId": "r1"}));
+        assert!(
+            matches!(cancel, DocumentRequest::CancelSearch { request_id } if request_id == "r1")
+        );
+    }
 }

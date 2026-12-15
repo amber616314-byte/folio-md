@@ -14,6 +14,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import { folderKey } from '../lib/useWorkspace';
 import { getMessages } from '../lib/i18n';
 import type {
   FileTreeNode,
@@ -41,7 +42,14 @@ interface SidebarProps {
   onOpenFolder: () => void;
   onNewBlankTab: () => void;
   onRefreshFolder: () => void;
-  onLoadFolderChildren?: (dirPath: string) => Promise<void>;
+  folderError?: string;
+  refreshId: number;
+  expandedDirs: Set<string>;
+  filterOverrides: Map<string, boolean>;
+  onSetFolderOpen: (path: string, value: boolean, filtering: boolean) => void;
+  onResetFilter: () => void;
+  onRetryFolder: (path: string) => void;
+  onCollapseFolders: () => void;
   onOpenFilePath: (filePath: string) => void;
   onOpenSearchMatch?: (filePath: string, sourceLine: number) => void;
   onRemoveRecentFile: (filePath: string) => void;
@@ -56,10 +64,15 @@ const TREE_OVERSCAN = 12;
 
 interface VisibleTreeRow {
   key: string;
-  kind: 'node' | 'loading';
+  kind: 'node' | 'loading' | 'error';
   node?: FileTreeNode;
   depth: number;
   isExpanded?: boolean;
+}
+
+function hasUnloadedFolder(nodes: FileTreeNode[]): boolean {
+  return nodes.some((node) => node.type === 'folder' &&
+    (node.loaded === false || Boolean(node.children && hasUnloadedFolder(node.children))));
 }
 
 function filterTree(nodes: FileTreeNode[], query: string): FileTreeNode[] {
@@ -87,20 +100,24 @@ function filterTree(nodes: FileTreeNode[], query: string): FileTreeNode[] {
 function flattenVisibleRows(
   nodes: FileTreeNode[],
   expandedDirs: Set<string>,
-  loadingDirs: Set<string>,
-  forceExpandAll: boolean,
+  filterOverrides?: Map<string, boolean>,
   depth = 0,
   out: VisibleTreeRow[] = []
 ): VisibleTreeRow[] {
   for (const node of nodes) {
     if (node.type === 'folder') {
-      const isExpanded = forceExpandAll || expandedDirs.has(node.path);
+      const key = folderKey(node.path);
+      const isExpanded = filterOverrides
+        ? filterOverrides.get(key) ?? Boolean(node.children)
+        : expandedDirs.has(key);
       out.push({ key: node.path, kind: 'node', node, depth, isExpanded });
       if (isExpanded) {
-        if (loadingDirs.has(node.path) && !node.children) {
+        if (node.error) {
+          out.push({ key: `${node.path}::__error__`, kind: 'error', node, depth: depth + 1 });
+        } else if (node.loaded === false && !node.children) {
           out.push({ key: `${node.path}::__loading__`, kind: 'loading', depth: depth + 1 });
         } else if (node.children && node.children.length > 0) {
-          flattenVisibleRows(node.children, expandedDirs, loadingDirs, forceExpandAll, depth + 1, out);
+          flattenVisibleRows(node.children, expandedDirs, filterOverrides, depth + 1, out);
         }
       }
     } else {
@@ -127,7 +144,14 @@ const SidebarInner: React.FC<SidebarProps> = ({
   onOpenFolder,
   onNewBlankTab,
   onRefreshFolder,
-  onLoadFolderChildren,
+  folderError,
+  refreshId,
+  expandedDirs,
+  filterOverrides,
+  onSetFolderOpen,
+  onResetFilter,
+  onRetryFolder,
+  onCollapseFolders,
   onOpenFilePath,
   onOpenSearchMatch,
   onRemoveRecentFile,
@@ -139,9 +163,12 @@ const SidebarInner: React.FC<SidebarProps> = ({
   const [filterText, setFilterText] = useState('');
   const [searchMode, setSearchMode] = useState<'files' | 'content'>('files');
   const [contentResult, setContentResult] = useState<FolderSearchResult | null>(null);
-  // Default all subfolders collapsed so huge workspaces (30k+ docs) stay tidy and render instantaneously
-  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
-  const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
+  const [searchAllNames, setSearchAllNames] = useState(false);
+  const remoteMode = searchMode === 'content' ? 'content' : searchAllNames ? 'filename' : null;
+  const changeFilter = (value: string) => {
+    setSearchAllNames(false);
+    setFilterText(value);
+  };
   const [creatingFile, setCreatingFile] = useState(false);
   const [newFileName, setNewFileName] = useState('');
   const [treeScrollTop, setTreeScrollTop] = useState(0);
@@ -151,10 +178,11 @@ const SidebarInner: React.FC<SidebarProps> = ({
   const lastFocusTokenRef = useRef(0);
   const msg = getMessages(language);
 
-  // Reset expanded folders & scroll offset whenever workspace root switches
+  // A disk scan must always be explicitly requested for the current folder.
   useEffect(() => {
-    setExpandedDirs(new Set());
-    setLoadingDirs(new Set());
+    setSearchAllNames(false);
+    setFilterText('');
+    setSearchMode('files');
     setTreeScrollTop(0);
     if (sidebarBodyRef.current) {
       sidebarBodyRef.current.scrollTop = 0;
@@ -178,6 +206,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
   useEffect(() => {
     if (!searchFocusRequest || searchFocusRequest.token === lastFocusTokenRef.current) return;
     lastFocusTokenRef.current = searchFocusRequest.token;
+    setSearchAllNames(false);
     setSearchMode(searchFocusRequest.mode);
     window.setTimeout(() => {
       searchInputRef.current?.focus();
@@ -188,39 +217,47 @@ const SidebarInner: React.FC<SidebarProps> = ({
   useEffect(() => {
     setContentResult(null);
     const query = filterText.trim();
-    if (searchMode !== 'content' || !folderPath || !query) return;
+    if (activeTab !== 'files' || !remoteMode || !folderPath || !query) return;
 
-    let cancelled = false;
+    const requestId = crypto.randomUUID();
+    let pending = false;
+    let disposed = false;
     const timer = window.setTimeout(async () => {
+      pending = true;
       let result: FolderSearchResult | undefined;
       try {
-        result = await window.folioAPI?.searchFolderContent?.(folderPath, query);
+        result = await window.folioAPI?.searchFolderContent?.(folderPath, query, {
+          mode: remoteMode, requestId,
+        });
       } catch (error) {
         result = { ok: false, query, files: [], totalMatches: 0, error: String(error) };
+      } finally {
+        pending = false;
       }
-      if (!cancelled) {
+      if (!disposed && !result?.cancelled) {
         setContentResult(result ?? { ok: false, query, files: [], totalMatches: 0 });
       }
-    }, 200);
+    }, remoteMode === 'content' ? 200 : 0);
 
     return () => {
-      cancelled = true;
+      disposed = true;
       window.clearTimeout(timer);
+      if (pending) void window.folioAPI?.cancelFolderSearch?.(requestId).catch(() => {});
     };
-  }, [searchMode, folderPath, filterText]);
+  }, [activeTab, remoteMode, folderPath, filterText, refreshId]);
 
-  const filteredTree = useMemo(() => filterTree(tree, filterText), [tree, filterText]);
-
-  const visibleRows = useMemo(
-    () =>
-      flattenVisibleRows(
-        filteredTree,
-        expandedDirs,
-        loadingDirs,
-        Boolean(filterText.trim())
-      ),
-    [filteredTree, expandedDirs, loadingDirs, filterText]
+  const hasFilter = Boolean(filterText.trim());
+  useEffect(() => {
+    if (hasFilter && !remoteMode && activeTab === 'files') return onResetFilter;
+  }, [hasFilter, filterText, remoteMode, activeTab, onResetFilter]);
+  const partialFilter = useMemo(
+    () => hasFilter && searchMode === 'files' && hasUnloadedFolder(tree),
+    [tree, hasFilter, searchMode]
   );
+  const visibleRows = useMemo(() => {
+    if (remoteMode && hasFilter) return [];
+    return flattenVisibleRows(filterTree(tree, filterText), expandedDirs, hasFilter ? filterOverrides : undefined);
+  }, [tree, expandedDirs, filterOverrides, filterText, remoteMode, hasFilter]);
 
   const normalizedActiveFile = useMemo(
     () => (activeFilePath ? activeFilePath.replace(/\\/g, '/').toLowerCase() : ''),
@@ -249,42 +286,13 @@ const SidebarInner: React.FC<SidebarProps> = ({
     return parts.length >= 2 ? parts[parts.length - 2] : '';
   };
 
-  const toggleDir = useCallback(
-    (node: FileTreeNode) => {
-      const dirPath = node.path;
-      const isExpanding = !expandedDirs.has(dirPath);
-      setExpandedDirs((prev) => {
-        const next = new Set(prev);
-        if (next.has(dirPath)) next.delete(dirPath);
-        else next.add(dirPath);
-        return next;
-      });
-      if (isExpanding && node.loaded === false && !node.children && onLoadFolderChildren) {
-        setLoadingDirs((prev) => {
-          const next = new Set(prev);
-          next.add(dirPath);
-          return next;
-        });
-        void onLoadFolderChildren(dirPath).finally(() => {
-          setLoadingDirs((prev) => {
-            if (!prev.has(dirPath)) return prev;
-            const next = new Set(prev);
-            next.delete(dirPath);
-            return next;
-          });
-        });
-      }
-    },
-    [expandedDirs, onLoadFolderChildren]
-  );
-
   const collapseAllDirs = useCallback(() => {
-    setExpandedDirs(new Set());
+    onCollapseFolders();
     if (sidebarBodyRef.current && sidebarBodyRef.current.scrollTop > 0) {
       sidebarBodyRef.current.scrollTop = 0;
       setTreeScrollTop(0);
     }
-  }, []);
+  }, [onCollapseFolders]);
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -310,6 +318,20 @@ const SidebarInner: React.FC<SidebarProps> = ({
     for (let idx = startIdx; idx < endIdx; idx++) {
       const row = visibleRows[idx];
       const top = idx * TREE_ROW_HEIGHT;
+      if (row.kind === 'error') {
+        const branch = row.node!;
+        renderedSlice.push(
+          <button key={row.key} type="button" className="tree-row tree-row-error"
+            data-action="retry-folder" title={branch.error}
+            style={{ position: 'absolute', top, left: 0, paddingLeft: `${12 + row.depth * 13}px` }}
+            onClick={() => onRetryFolder(branch.path)}
+          >
+            <span className="tree-row-name">{msg.sidebar.folderReadError}</span>
+            <span>{msg.sidebar.retry}</span>
+          </button>
+        );
+        continue;
+      }
       if (row.kind === 'loading') {
         renderedSlice.push(
           <div
@@ -346,8 +368,9 @@ const SidebarInner: React.FC<SidebarProps> = ({
               right: 0,
               paddingLeft: `${8 + row.depth * 13}px`,
             }}
-            onClick={() => toggleDir(node)}
-            title={node.path}
+            onClick={() => onSetFolderOpen(node.path, !isExpanded, hasFilter)}
+            aria-expanded={isExpanded}
+            title={node.error || node.path}
           >
             {isExpanded ? (
               <ChevronDown size={12.5} strokeWidth={1.7} style={{ flexShrink: 0 }} />
@@ -360,6 +383,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
               <Folder size={13.5} strokeWidth={1.6} style={{ flexShrink: 0, opacity: 0.72 }} />
             )}
             <span className="tree-row-name">{node.name}</span>
+            {node.error && !isExpanded && <span className="tree-error-marker" aria-label={msg.sidebar.folderReadError}>!</span>}
           </button>
         );
       } else {
@@ -466,7 +490,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                     data-action="collapse-all-folders"
                     style={{ height: 24, minWidth: 24, padding: 0 }}
                     onClick={collapseAllDirs}
-                    disabled={expandedDirs.size === 0}
+                    disabled={hasFilter || expandedDirs.size === 0}
                     title={msg.sidebar.collapseAllFolders}
                   >
                     <ChevronsDownUp size={13.5} strokeWidth={1.6} />
@@ -475,6 +499,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                     type="button"
                     className="icon-btn"
                     style={{ height: 24, minWidth: 24, padding: 0 }}
+                    data-action="refresh-folder"
                     onClick={onRefreshFolder}
                     title={msg.common.refresh}
                   >
@@ -491,6 +516,15 @@ const SidebarInner: React.FC<SidebarProps> = ({
                   </button>
                 </div>
               </div>
+
+              {folderError && (
+                <div className="sidebar-folder-notice" role="alert" title={folderError}>
+                  <span>{msg.sidebar.folderReadError} · {folderError}</span>
+                  <button type="button" data-action="retry-root" onClick={onRefreshFolder}>
+                    {msg.sidebar.retry}
+                  </button>
+                </div>
+              )}
 
               {creatingFile && (
                 <form className="new-file-box" onSubmit={handleCreateSubmit}>
@@ -523,13 +557,13 @@ const SidebarInner: React.FC<SidebarProps> = ({
                         : msg.sidebar.filterPlaceholder
                     }
                     value={filterText}
-                    onChange={(e) => setFilterText(e.target.value)}
+                    onChange={(e) => changeFilter(e.target.value)}
                   />
                   {filterText && (
                     <button
                       type="button"
                       className="sidebar-search-clear"
-                      onClick={() => setFilterText('')}
+                      onClick={() => changeFilter('')}
                       aria-label={msg.find.closeTitle}
                     >
                       <X size={11.5} strokeWidth={1.8} />
@@ -543,7 +577,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                     aria-selected={searchMode === 'files'}
                     data-sidebar-search-mode="files"
                     className={`sidebar-search-mode-btn ${searchMode === 'files' ? 'active' : ''}`}
-                    onClick={() => setSearchMode('files')}
+                    onClick={() => { setSearchAllNames(false); setSearchMode('files'); }}
                   >
                     {msg.sidebar.searchModeFiles}
                   </button>
@@ -554,6 +588,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                     data-sidebar-search-mode="content"
                     className={`sidebar-search-mode-btn ${searchMode === 'content' ? 'active' : ''}`}
                     onClick={() => {
+                      setSearchAllNames(false);
                       setSearchMode('content');
                       searchInputRef.current?.focus();
                     }}
@@ -561,15 +596,27 @@ const SidebarInner: React.FC<SidebarProps> = ({
                     {msg.sidebar.searchModeContent}
                   </button>
                 </div>
+                {(partialFilter || searchAllNames) && (
+                  <div className="sidebar-folder-notice">
+                    {!searchAllNames && <span>{msg.sidebar.loadedOnly}</span>}
+                    <button type="button" data-action={searchAllNames ? 'filter-loaded' : 'search-all-filenames'}
+                      onClick={() => setSearchAllNames((value) => !value)}
+                    >
+                      {searchAllNames ? msg.sidebar.filterLoaded : msg.sidebar.searchAllNames}
+                    </button>
+                  </div>
+                )}
               </div>
             </>
           )}
 
           <div ref={sidebarBodyRef} className="sidebar-body" onScroll={handleTreeScroll}>
             {folderPath ? (
-              searchMode === 'content' && filterText.trim() ? (
+              remoteMode && hasFilter ? (
                 !contentResult ? (
-                  <div className="sidebar-empty" role="status">{msg.sidebar.searchingContent}</div>
+                  <div className="sidebar-empty" role="status">
+                    {searchAllNames ? msg.sidebar.searchingNames : msg.sidebar.searchingContent}
+                  </div>
                 ) : !contentResult.ok ? (
                   <div className="sidebar-empty" role="alert" title={contentResult.error}>
                     {msg.sidebar.contentSearchFailed}
@@ -577,7 +624,9 @@ const SidebarInner: React.FC<SidebarProps> = ({
                 ) : contentResult.files.length > 0 ? (
                   <div className="sidebar-content-results">
                     <div className="sidebar-content-summary" role="status">
-                      {msg.sidebar.contentMatchSummary(contentResult.files.length, contentResult.totalMatches)}
+                      {searchAllNames
+                        ? msg.sidebar.filenameCount(contentResult.files.length)
+                        : msg.sidebar.contentMatchSummary(contentResult.files.length, contentResult.totalMatches)}
                       {contentResult.truncated && <div>{msg.sidebar.partialSearchResults}</div>}
                     </div>
                     {contentResult.files.map((fileRes) => (
@@ -589,10 +638,16 @@ const SidebarInner: React.FC<SidebarProps> = ({
                           title={fileRes.relPath}
                         >
                           <FileText size={12.5} strokeWidth={1.6} style={{ flexShrink: 0, opacity: 0.7 }} />
-                          <span className="sidebar-match-filename">
-                            {fileRes.fileName.replace(/\.(md|markdown)$/i, '')}
-                          </span>
-                          <span className="sidebar-match-count">{fileRes.matches.length}</span>
+                          {searchAllNames ? (
+                            <span className="sidebar-match-path">{fileRes.relPath}</span>
+                          ) : (
+                            <>
+                              <span className="sidebar-match-filename">
+                                {fileRes.fileName.replace(/\.(md|markdown)$/i, '')}
+                              </span>
+                              <span className="sidebar-match-count">{fileRes.matches.length}</span>
+                            </>
+                          )}
                         </button>
                         {fileRes.matches.map((m, idx) => {
                           const before = m.snippet.slice(0, m.matchStart);
@@ -624,14 +679,14 @@ const SidebarInner: React.FC<SidebarProps> = ({
                   </div>
                 ) : (
                   <div className="sidebar-empty" role="status">
-                    {contentResult.truncated ? msg.sidebar.partialSearchEmpty : msg.sidebar.noContentMatches}
+                    {contentResult.truncated ? msg.sidebar.partialSearchEmpty : searchAllNames ? msg.sidebar.noMatchingDocs : msg.sidebar.noContentMatches}
                   </div>
                 )
               ) : visibleRows.length > 0 ? (
                 renderVirtualTree()
               ) : (
                 <div className="sidebar-empty">
-                  {filterText.trim() ? msg.sidebar.noMatchingDocs : msg.sidebar.noMarkdownInFolder}
+                  {partialFilter ? msg.sidebar.noLoadedMatches : hasFilter ? msg.sidebar.noMatchingDocs : msg.sidebar.noMarkdownInFolder}
                 </div>
               )
             ) : (
