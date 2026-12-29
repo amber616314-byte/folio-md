@@ -18,7 +18,8 @@ import {
   type SavedEditorImage,
 } from '../lib/editorImages';
 import { useWorkspace } from '../lib/useWorkspace';
-import { renderMarkdown } from '../lib/markdown';
+import { markdownStats, renderMarkdown } from '../lib/markdown';
+import { sampleSlides, slideText } from '../lib/slideText';
 import { getWelcomeMarkdown } from '../lib/welcomeDoc';
 import { TitleBar, type SettingsTabId } from './TitleBar';
 import { Sidebar } from './Sidebar';
@@ -33,6 +34,7 @@ import type {
   AppSettings,
   BuiltInThemeId,
   DocTab,
+  DiskVersion,
   InstalledCustomTheme,
   PinBoardState,
   ReadingSession,
@@ -46,6 +48,7 @@ import type {
 const EMPTY_TOC: TocItem[] = [];
 
 const RichEditorPane = lazy(() => import('./RichEditorPane'));
+const SlideWorkspace = lazy(() => import('./SlideWorkspace'));
 
 const SETTINGS_KEY = 'folio-md-settings-v2';
 const SESSION_KEY = 'folio-md-session-v1';
@@ -87,6 +90,7 @@ function loadSettings(): AppSettings {
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      viewMode: parsed.viewMode && parsed.viewMode !== 'slides' ? parsed.viewMode : 'read',
       language: resolveInitialLanguage(parsed.language),
     };
   } catch {
@@ -105,6 +109,7 @@ function loadReadingSession(): ReadingSession | null {
       .slice(0, MAX_SESSION_TABS)
       .map((t) => ({
         filePath: t.filePath,
+        slideCursor: Number.isSafeInteger(t.slideCursor) && t.slideCursor! >= 0 ? t.slideCursor : undefined,
         scrollTop: typeof t.scrollTop === 'number' && Number.isFinite(t.scrollTop) ? Math.max(0, t.scrollTop) : 0,
         scrollRatio:
           typeof t.scrollRatio === 'number' && Number.isFinite(t.scrollRatio)
@@ -154,6 +159,28 @@ function toggleTaskAtLine(source: string, line: number): string {
     state === ' ' ? '[x]' : '[ ]'
   );
   return lines.join('\n');
+}
+
+// Treat the text and its on-disk format as one version, including format-only updates.
+function reconcileDisk(tab: DocTab, disk: DiskVersion, reload = false): DocTab {
+  const dirty = tab.content !== tab.savedContent;
+  const matchesDraft = tab.content === disk.content;
+  if (!reload && dirty && !matchesDraft && disk.content !== tab.savedContent) {
+    return { ...tab, externalConflict: disk };
+  }
+  const encoding = disk.encoding ?? tab.sourceEncoding;
+  return {
+    ...tab,
+    content: dirty && !reload ? tab.content : disk.content,
+    savedContent: disk.content,
+    sourceEncoding: encoding,
+    lineEnding: disk.lineEnding ?? tab.lineEnding,
+    hasBom: disk.hasBom ?? tab.hasBom,
+    mtimeMs: disk.mtimeMs ?? tab.mtimeMs,
+    encodingBannerDismissed: encoding !== tab.sourceEncoding && encoding !== 'utf-8'
+      ? false : tab.encodingBannerDismissed,
+    externalConflict: null,
+  };
 }
 
 interface ToastItem {
@@ -317,6 +344,7 @@ export const App: React.FC = () => {
     tabsRef.current = next;
     setTabState(next);
   }, []);
+  const slideCursors = useRef(new Map<string, number>());
   const previousTabsRef = useRef(tabs);
   useEffect(() => {
     const openIds = new Set(tabs.map((tab) => tab.id));
@@ -324,6 +352,7 @@ export const App: React.FC = () => {
       if (!openIds.has(tabId)) {
         clearAllTabEditorCaches(tabId);
         clearSourceEditorTabState(tabId);
+        slideCursors.current.delete(tabId);
       }
     }
     previousTabsRef.current = tabs;
@@ -337,11 +366,18 @@ export const App: React.FC = () => {
   );
 
   const isDirty = activeTab.content !== activeTab.savedContent;
+  const slidesMode = Boolean(activeTab.slides);
+  const viewSettings: AppSettings = slidesMode ? { ...settings, viewMode: 'slides' } : settings;
+  const slideMsg = slideText[settings.language];
 
-  const deferredContent = useDeferredValue(activeTab.content);
+  const deferredTab = useDeferredValue(activeTab);
+  const deferredContent = deferredTab.id === activeTab.id && deferredTab.slides === activeTab.slides
+    ? deferredTab.content : activeTab.content;
   const rendered = useMemo(
-    () => renderMarkdown(deferredContent, activeTab.dirPath, settings.language),
-    [deferredContent, activeTab.dirPath, settings.language]
+    () => slidesMode
+      ? { html: '', toc: EMPTY_TOC, ...markdownStats(deferredContent) }
+      : renderMarkdown(deferredContent, activeTab.dirPath, settings.language),
+    [deferredContent, activeTab.dirPath, settings.language, slidesMode]
   );
 
   const pushToast = useCallback((message: string, isError = false) => {
@@ -361,6 +397,28 @@ export const App: React.FC = () => {
       return next;
     });
   }, []);
+
+  // Presentation is a property of this tab. Ordinary documents keep their preferred view.
+  const updateView = useCallback((patch: Partial<AppSettings>) => {
+    const { viewMode, ...rest } = patch;
+    if (viewMode) {
+      flushActiveRichEditor();
+      const slides = viewMode === 'slides';
+      setTabs((tabs) => tabs.map(tab => {
+        if (tab.id !== activeTab.id || Boolean(tab.slides) === slides) return tab;
+        if (tab.isWelcome && !tab.filePath && tab.content === tab.savedContent) {
+          const content = slides ? sampleSlides(settings.language) : getWelcomeMarkdown(settings.language);
+          const title = slides ? slideMsg.deck : msg.common.welcomeTitle;
+          clearSourceEditorTabState(tab.id);
+          clearAllTabEditorCaches(tab.id);
+          return { ...tab, slides, title, content, savedContent: content };
+        }
+        return { ...tab, slides };
+      }));
+    }
+    if (viewMode !== 'slides') updateSettings(patch);
+    else if (Object.keys(rest).length) updateSettings(rest);
+  }, [activeTab.id, settings.language, slideMsg, msg, setTabs, updateSettings]);
 
   const recordRecentFile = useCallback((filePath: string, name: string) => {
     setSettings((prev) => {
@@ -514,6 +572,10 @@ export const App: React.FC = () => {
     setTabs((prev) =>
       prev.map((t) => {
         if (t.isWelcome && t.content !== '' && t.content === t.savedContent) {
+          if (t.slides) {
+            const content = sampleSlides(settings.language);
+            return { ...t, title: slideMsg.deck, content, savedContent: content };
+          }
           if (t.content === welcomeContent && t.title === welcomeTitle) return t;
           return { ...t, title: welcomeTitle, content: welcomeContent, savedContent: welcomeContent };
         }
@@ -545,52 +607,14 @@ export const App: React.FC = () => {
       if (
         !current || current.filePath !== filePath ||
         current.savedContent !== activeTab.savedContent || current.mtimeMs !== activeTab.mtimeMs ||
+        current.lineEnding !== activeTab.lineEnding || current.hasBom !== activeTab.hasBom ||
         current.sourceEncoding !== activeTab.sourceEncoding || current.externalConflict !== activeTab.externalConflict
       ) return;
-      if (res.content === current.savedContent && (!res.encoding || res.encoding === current.sourceEncoding)) return;
-      flushActiveRichEditor();
-      setTabs((prev) =>
-        prev.map((tab) => {
-          if (tab.id !== targetTabId) return tab;
-          const nextEncoding = res.encoding ?? tab.sourceEncoding;
-          const nextLineEnding = res.lineEnding ?? tab.lineEnding;
-          const nextHasBom = res.hasBom ?? tab.hasBom;
-          const encodingChanged = Boolean(res.encoding && res.encoding !== tab.sourceEncoding);
-          const contentChanged = res.content !== tab.savedContent;
-          const tabDirty = tab.content !== tab.savedContent;
-          if (!tabDirty) {
-            return {
-              ...tab,
-              content: res.content!,
-              savedContent: res.content!,
-              mtimeMs: res.mtimeMs ?? tab.mtimeMs,
-              sourceEncoding: nextEncoding,
-              lineEnding: nextLineEnding,
-              hasBom: nextHasBom,
-              encodingBannerDismissed:
-                encodingChanged && nextEncoding !== 'utf-8' ? false : tab.encodingBannerDismissed,
-              externalConflict: null,
-              externalConflictMtimeMs: null,
-              externalConflictEncoding: null,
-            };
-          }
-
-          return {
-            ...tab,
-            sourceEncoding:
-              !contentChanged && encodingChanged ? nextEncoding : tab.sourceEncoding,
-            encodingBannerDismissed:
-              !contentChanged && encodingChanged && nextEncoding !== 'utf-8'
-                ? false
-                : tab.encodingBannerDismissed,
-            externalConflict: contentChanged ? res.content! : tab.externalConflict,
-            externalConflictMtimeMs: contentChanged
-              ? (res.mtimeMs ?? tab.externalConflictMtimeMs)
-              : tab.externalConflictMtimeMs,
-            externalConflictEncoding: contentChanged ? (nextEncoding ?? null) : tab.externalConflictEncoding,
-          };
-        })
-      );
+      const disk = { ...res, content: res.content };
+      if (disk.content !== current.savedContent) flushActiveRichEditor();
+      setTabs((tabs) => tabs.map((tab) => tab.id === targetTabId ? reconcileDisk(tab, disk) : tab));
+    }).catch((error) => {
+      if (!cancelled) pushToast(error.message || msg.toasts.cannotOpenFile, true);
     });
 
     return () => {
@@ -778,8 +802,11 @@ export const App: React.FC = () => {
                 scrollTop: item.scrollTop,
                 scrollRatio: item.scrollRatio,
               });
+              const id = makeId();
+              if (item.slideCursor !== undefined) slideCursors.current.set(id, item.slideCursor);
               loadedTabs.push({
-                id: makeId(),
+                id,
+                slides: item.slideCursor !== undefined,
                 title: res.name || msg.common.untitledMd,
                 filePath: res.filePath,
                 dirPath: res.dir || null,
@@ -862,48 +889,13 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!window.folioAPI) return;
 
-    const unsubFile = window.folioAPI.onFileExternalChange(
-      ({ filePath, content, encoding, lineEnding, hasBom, mtimeMs }) => {
-        const targetKey = normalizePathKey(filePath);
-        const diskChanged = tabsRef.current.some((tab) =>
-          normalizePathKey(tab.filePath) === targetKey &&
-          (content !== tab.savedContent || (encoding && encoding !== tab.sourceEncoding))
-        );
-        if (diskChanged) flushActiveRichEditor();
-        setTabs((prev) =>
-          prev.map((tab) => {
-            if (!tab.filePath || normalizePathKey(tab.filePath) !== targetKey) return tab;
-            const nextEncoding = encoding ?? tab.sourceEncoding;
-            const nextLineEnding = lineEnding ?? tab.lineEnding;
-            const nextHasBom = hasBom ?? tab.hasBom;
-            const encodingChanged = Boolean(encoding && encoding !== tab.sourceEncoding);
-            if (tab.content === content && !encodingChanged) return tab;
-            const tabDirty = tab.content !== tab.savedContent;
-            if (!tabDirty) {
-              return {
-                ...tab,
-                content,
-                savedContent: content,
-                mtimeMs,
-                sourceEncoding: nextEncoding,
-                lineEnding: nextLineEnding,
-                hasBom: nextHasBom,
-                encodingBannerDismissed: encodingChanged && nextEncoding !== 'utf-8' ? false : tab.encodingBannerDismissed,
-                externalConflict: null,
-                externalConflictMtimeMs: null,
-                externalConflictEncoding: null,
-              };
-            }
-            return {
-              ...tab,
-              externalConflict: content,
-              externalConflictMtimeMs: mtimeMs,
-              externalConflictEncoding: nextEncoding ?? null,
-            };
-          })
-        );
-      }
-    );
+    const unsubFile = window.folioAPI.onFileExternalChange((disk) => {
+      const key = normalizePathKey(disk.filePath);
+      const matching = (tab: DocTab) => tab.filePath && normalizePathKey(tab.filePath) === key;
+      if (!tabsRef.current.some(matching)) return;
+      flushActiveRichEditor();
+      setTabs((tabs) => tabs.map((tab) => matching(tab) ? reconcileDisk(tab, disk) : tab));
+    });
 
     const unsubFolder = window.folioAPI.onFolderChanged(changed);
 
@@ -949,6 +941,7 @@ export const App: React.FC = () => {
         const pos = scrollPositionsRef.current.get(normalizePathKey(t.filePath));
         return {
           filePath: t.filePath!,
+          slideCursor: t.slides ? slideCursors.current.get(t.id) ?? 0 : undefined,
           scrollTop: pos?.scrollTop ?? 0,
           scrollRatio: pos?.scrollRatio ?? 0,
         };
@@ -1046,18 +1039,19 @@ export const App: React.FC = () => {
   const handleNewBlankTab = useCallback(() => {
     const newTab: DocTab = {
       id: makeId(),
-      title: msg.common.untitledMd,
+      title: slidesMode ? slideMsg.untitled + '.md' : msg.common.untitledMd,
       filePath: null,
       dirPath: folderPath,
-      content: `# ${msg.common.untitled}\n\n`,
+      slides: slidesMode,
+      content: `# ${slidesMode ? slideMsg.title : msg.common.untitled}\n\n`,
       savedContent: '',
     };
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(newTab.id);
-    if (settings.viewMode === 'read') {
+    if (!slidesMode && settings.viewMode === 'read') {
       updateSettings({ viewMode: 'split' });
     }
-  }, [folderPath, settings.viewMode, updateSettings, msg]);
+  }, [folderPath, settings.viewMode, updateSettings, msg, slidesMode, slideMsg, setTabs]);
 
   const handleCloseTab = useCallback(
     (tabId: string, e?: React.MouseEvent) => {
@@ -1099,9 +1093,13 @@ export const App: React.FC = () => {
 
   const changeTabContent = useCallback(
     (tabId: string, nextContent: string) => {
-      setTabs((prev) =>
-        prev.map((t) => (t.id === tabId ? { ...t, content: nextContent } : t))
-      );
+      setTabs(tabs => tabs.map(tab => {
+        if (tab.id !== tabId || tab.content === nextContent) return tab;
+        const edited = { ...tab, content: nextContent };
+        return tab.externalConflict?.content === nextContent
+          ? reconcileDisk(edited, tab.externalConflict)
+          : edited;
+      }));
     },
     [setTabs]
   );
@@ -1120,12 +1118,44 @@ export const App: React.FC = () => {
     [msg]
   );
 
+  const reloadConflict = async () => {
+    const api = window.folioAPI;
+    if (!api) return;
+    flushActiveRichEditor();
+    const target = tabsRef.current.find((tab) => tab.id === activeTab.id);
+    if (!target?.filePath || !target.externalConflict) return;
+    try {
+      // The watcher may still be debouncing a newer version when Reload is clicked.
+      const res = await api.readFile(target.filePath);
+      if (!res.ok || res.content === undefined) {
+        pushToast(res.error || msg.toasts.cannotOpenFile, true);
+        return;
+      }
+      flushActiveRichEditor();
+      if (!tabsRef.current.includes(target)) {
+        pushToast(msg.conflict.reloadCancelled, true);
+        return;
+      }
+      const next = reconcileDisk(target, { ...res, content: res.content }, true);
+      setTabs((tabs) => tabs.map((tab) => tab === target ? next : tab));
+      pushToast(msg.conflict.reloaded);
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : msg.toasts.cannotOpenFile, true);
+    }
+  };
+
+  const showRecoveredFile = useCallback((path?: string) => {
+    if (path && window.confirm(msg.conflict.recovery(path))) {
+      void window.folioAPI?.revealInExplorer(path);
+    }
+  }, [msg]);
+
   const saveTabAs = useCallback(
     async (targetTab: DocTab): Promise<boolean> => {
       if (!window.folioAPI) return false;
-      const defaultName = targetTab.title.endsWith('.md')
-        ? targetTab.title
-        : `${targetTab.title}.md`;
+      const defaultName = targetTab.externalConflict
+        ? targetTab.title.replace(/\.[^.]+$/, '') + '.draft.md'
+        : targetTab.title.endsWith('.md') ? targetTab.title : targetTab.title + '.md';
       const res = await window.folioAPI.saveAsDialog(defaultName);
       if (res.canceled) return false;
       if (!res.ok || !res.filePath) {
@@ -1134,6 +1164,10 @@ export const App: React.FC = () => {
       }
 
       const savedKey = normalizePathKey(res.filePath);
+      if (targetTab.externalConflict && savedKey === normalizePathKey(targetTab.filePath)) {
+        pushToast(msg.conflict.chooseOtherPath, true);
+        return false;
+      }
       const isDestination = (t: DocTab) =>
         t.id !== targetTab.id && normalizePathKey(t.filePath) === savedKey;
       flushActiveRichEditor();
@@ -1147,6 +1181,7 @@ export const App: React.FC = () => {
         lineEnding: targetTab.lineEnding,
         hasBom: targetTab.hasBom,
       });
+      showRecoveredFile(written.recoveryPath);
       if (!written.ok) {
         pushToast(written.error || msg.toasts.saveFailed, true);
         return false;
@@ -1156,8 +1191,8 @@ export const App: React.FC = () => {
         const other = prev.find(isDestination);
         if (other && (other.content !== other.savedContent || !prev.some((t) => t.id === targetTab.id))) {
           // Keep the destination's live draft if it changed while the write was pending.
-          const observedOwnWrite = other.externalConflict === targetTab.content &&
-            (!other.externalConflictEncoding || other.externalConflictEncoding === 'utf-8');
+          const observedOwnWrite = other.externalConflict?.content === targetTab.content &&
+            (!other.externalConflict.encoding || other.externalConflict.encoding === 'utf-8');
           return prev.map((t) => t.id === other.id ? {
             ...t,
             content: t.content === t.savedContent ? targetTab.content : t.content,
@@ -1166,11 +1201,7 @@ export const App: React.FC = () => {
             sourceEncoding: 'utf-8',
             lineEnding: targetTab.lineEnding,
             hasBom: targetTab.hasBom,
-            ...(observedOwnWrite && {
-              externalConflict: null,
-              externalConflictMtimeMs: null,
-              externalConflictEncoding: null,
-            }),
+            ...(observedOwnWrite && { externalConflict: null }),
           } : t);
         }
         if (other) setActiveTabId((id) => id === other.id ? targetTab.id : id);
@@ -1189,8 +1220,6 @@ export const App: React.FC = () => {
                   encodingBannerDismissed: false,
                   isWelcome: false,
                   externalConflict: null,
-                  externalConflictMtimeMs: null,
-                  externalConflictEncoding: null,
                 }
               : t
           );
@@ -1199,7 +1228,7 @@ export const App: React.FC = () => {
       pushToast(msg.toasts.savedFile(res.name || defaultName));
       return true;
     },
-    [setTabs, recordRecentFile, pushToast, msg]
+    [setTabs, recordRecentFile, showRecoveredFile, pushToast, msg]
   );
 
   const saveTab = useCallback(
@@ -1208,10 +1237,7 @@ export const App: React.FC = () => {
       if (!snapshot.filePath) return saveTabAs(snapshot);
 
       // Never rewrite an unchanged file on disk (protects legacy/GBK files and avoids needless disk writes)
-      if (
-        snapshot.content === snapshot.savedContent &&
-        (snapshot.externalConflict === null || snapshot.externalConflict === undefined)
-      ) {
+      if (snapshot.content === snapshot.savedContent && !snapshot.externalConflict) {
         return true;
       }
 
@@ -1236,31 +1262,29 @@ export const App: React.FC = () => {
         encodingConfirmed = true;
       }
 
-      let forceWrite = false;
       let expectedExists = true;
-      let confirmedDiskContent: string | undefined;
-      let confirmedDiskEncoding: DocTab['sourceEncoding'];
+      let confirmed = snapshot.externalConflict;
+      if (confirmed && !await confirmOverwrite(snapshot.title)) return false;
 
-      if (snapshot.externalConflict !== null && snapshot.externalConflict !== undefined) {
-        const ok = await confirmOverwrite(snapshot.title);
-        if (!ok) return false;
-        forceWrite = true;
-        confirmedDiskContent = snapshot.externalConflict;
-        confirmedDiskEncoding = snapshot.externalConflictEncoding ?? undefined;
-      }
-
-      const writePayload = () =>
-        window.folioAPI!.writeFile(snapshot.filePath!, snapshot.content, {
-          lineEnding: snapshot.lineEnding || '\n',
-          hasBom: Boolean(snapshot.hasBom),
+      const writePayload = async () => {
+        const result = await window.folioAPI!.writeFile(snapshot.filePath!, snapshot.content, {
+          lineEnding: confirmed?.lineEnding ?? snapshot.lineEnding ?? '\n',
+          hasBom: confirmed?.hasBom ?? Boolean(snapshot.hasBom),
           expectedMtimeMs: snapshot.mtimeMs,
           expectedSavedContent: snapshot.savedContent,
           expectedEncoding: encodingConfirmed ? undefined : snapshot.sourceEncoding,
+          expectedLineEnding: snapshot.lineEnding,
+          expectedHasBom: snapshot.hasBom,
           expectedExists,
-          confirmedDiskContent,
-          confirmedDiskEncoding,
-          force: forceWrite,
+          confirmedDiskContent: confirmed?.content,
+          confirmedDiskEncoding: confirmed?.encoding,
+          confirmedDiskLineEnding: confirmed?.lineEnding,
+          confirmedDiskHasBom: confirmed?.hasBom,
+          force: Boolean(confirmed),
         });
+        showRecoveredFile(result.recoveryPath);
+        return result;
+      };
 
       let res = await writePayload();
 
@@ -1272,9 +1296,7 @@ export const App: React.FC = () => {
             : window.confirm(msg.conflict.confirmOverwrite(snapshot.title));
           if (!recreate) return false;
           expectedExists = false;
-          forceWrite = false;
-          confirmedDiskContent = undefined;
-          confirmedDiskEncoding = undefined;
+          confirmed = null;
           res = await writePayload();
           continue;
         }
@@ -1302,25 +1324,20 @@ export const App: React.FC = () => {
           continue;
         }
 
-        if (res.conflict) {
-          setTabs((prev) =>
-            prev.map((t) =>
-              t.id === snapshot.id
-                ? {
-                    ...t,
-                    externalConflict: res.diskContent ?? t.externalConflict,
-                    externalConflictMtimeMs: res.diskMtimeMs ?? t.externalConflictMtimeMs,
-                    externalConflictEncoding: res.diskEncoding ?? t.externalConflictEncoding,
-                  }
-                : t
-            )
-          );
-          const ok = await confirmOverwrite(snapshot.title);
-          if (!ok) return false;
+        if (res.conflict && res.diskContent !== undefined) {
+          const disk = {
+            content: res.diskContent,
+            encoding: res.diskEncoding,
+            lineEnding: res.diskLineEnding,
+            hasBom: res.diskHasBom,
+            mtimeMs: res.diskMtimeMs,
+          };
+          setTabs((tabs) => tabs.map((tab) =>
+            tab.id === snapshot.id ? { ...tab, externalConflict: disk } : tab
+          ));
+          if (!await confirmOverwrite(snapshot.title)) return false;
           expectedExists = true;
-          forceWrite = true;
-          confirmedDiskContent = res.diskContent;
-          confirmedDiskEncoding = res.diskEncoding;
+          confirmed = disk;
           res = await writePayload();
           continue;
         }
@@ -1340,10 +1357,12 @@ export const App: React.FC = () => {
                 savedContent: snapshot.content,
                 mtimeMs: res.mtimeMs,
                 sourceEncoding: 'utf-8',
+                lineEnding: confirmed?.lineEnding ?? snapshot.lineEnding,
+                hasBom: confirmed?.hasBom ?? snapshot.hasBom,
                 encodingBannerDismissed: false,
-                externalConflict: null,
-                externalConflictMtimeMs: null,
-                externalConflictEncoding: null,
+                externalConflict: t.externalConflict && t.externalConflict !== confirmed &&
+                  t.externalConflict !== snapshot.externalConflict && t.externalConflict.content !== snapshot.content
+                  ? t.externalConflict : null,
               }
             : t
         )
@@ -1351,7 +1370,7 @@ export const App: React.FC = () => {
       pushToast(msg.toasts.savedFile(snapshot.title));
       return true;
     },
-    [setTabs, saveTabAs, confirmOverwrite, pushToast, msg]
+    [setTabs, saveTabAs, confirmOverwrite, showRecoveredFile, pushToast, msg]
   );
 
   const requestSave = useCallback((tabId: string, saveAs = false) => {
@@ -1521,14 +1540,21 @@ export const App: React.FC = () => {
     setIsExporting(true);
     try {
       // Capture one document before loading export code or awaiting diagram rendering.
-      const html = snapshot.content === deferredContent
-        ? rendered.html
-        : renderMarkdown(snapshot.content, snapshot.dirPath, settings.language).html;
-      const { buildStandaloneHtml, buildPngExportHtml } = await import('../lib/exportHtml');
-      const documentHtml = format === 'png'
-        ? await buildPngExportHtml(html, baseName, settings, activeCustomTheme)
-        : await buildStandaloneHtml(html, baseName, settings, format === 'pdf', activeCustomTheme);
-      const result = await write(documentHtml, baseName);
+      let result;
+      if (snapshot.slides && format === 'pdf') {
+        const { buildSlidePdf } = await import('../lib/slideExport');
+        const html = await buildSlidePdf(snapshot.content, snapshot.dirPath, settings.language, baseName);
+        result = await api.exportPdf(html, baseName, true);
+      } else {
+        const html = !snapshot.slides && snapshot.content === deferredContent
+          ? rendered.html
+          : renderMarkdown(snapshot.content, snapshot.dirPath, settings.language).html;
+        const { buildStandaloneHtml, buildPngExportHtml } = await import('../lib/exportHtml');
+        const documentHtml = format === 'png'
+          ? await buildPngExportHtml(html, baseName, settings, activeCustomTheme)
+          : await buildStandaloneHtml(html, baseName, settings, format === 'pdf', activeCustomTheme);
+        result = await write(documentHtml, baseName);
+      }
       if (result.canceled) return;
       if (!result.ok) pushToast(result.error || failed, true);
       else if ('truncated' in result && result.truncated) pushToast(msg.toasts.pngExportedTruncated);
@@ -1770,7 +1796,7 @@ export const App: React.FC = () => {
         e.preventDefault();
         const cycle =
           settings.viewMode === 'read' ? 'split' : settings.viewMode === 'split' ? 'edit' : 'read';
-        updateSettings({ viewMode: cycle });
+        updateView({ viewMode: slidesMode ? 'read' : cycle });
       } else if (key === '\\') {
         e.preventDefault();
         if (settings.focusMode) {
@@ -1811,6 +1837,8 @@ export const App: React.FC = () => {
     handleCloseTab,
     toggleFocusMode,
     updateSettings,
+    updateView,
+    slidesMode,
   ]);
 
   const handleDragEnter = (e: React.DragEvent) => {
@@ -1882,8 +1910,8 @@ export const App: React.FC = () => {
 
   const showPreview = settings.viewMode === 'read' || settings.viewMode === 'split';
   const showEditor = settings.viewMode === 'split' || settings.viewMode === 'edit';
-  const showSidebar = settings.showLeftSidebar && !settings.focusMode;
-  const showOutlineRail = settings.showRightOutline && !settings.focusMode && showPreview;
+  const showSidebar = !slidesMode && settings.showLeftSidebar && !settings.focusMode;
+  const showOutlineRail = !slidesMode && settings.showRightOutline && !settings.focusMode && showPreview;
   const showTabBar = tabs.length > 1;
 
   const effectiveMermaidTheme = activeCustomTheme
@@ -1940,7 +1968,7 @@ export const App: React.FC = () => {
 
       <div className="stage">
         <TitleBar
-          settings={settings}
+          settings={viewSettings}
           isMac={isMac}
           customThemes={customThemes}
           settingsOpenRequest={settingsOpenRequest}
@@ -1950,7 +1978,7 @@ export const App: React.FC = () => {
           isDirty={isDirty}
           isScrolled={isScrolled}
           isExporting={isExporting}
-          onUpdateSettings={updateSettings}
+          onUpdateSettings={updateView}
           onImportCustomTheme={handleImportCustomTheme}
           onRemoveCustomTheme={handleRemoveCustomTheme}
           onCopyAiThemePrompt={handleCopyAiThemePrompt}
@@ -2003,37 +2031,14 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {activeTab.externalConflict !== null && activeTab.externalConflict !== undefined && (
+        {activeTab.externalConflict && (
           <div className="conflict-banner">
             <span>{msg.conflict.message}</span>
             <div className="conflict-actions">
               <button
                 type="button"
                 className="icon-btn primary"
-                onClick={() => {
-                  const latest = activeTab.externalConflict!;
-                  const latestMtime = activeTab.externalConflictMtimeMs ?? activeTab.mtimeMs;
-                  const latestEncoding = activeTab.externalConflictEncoding ?? activeTab.sourceEncoding;
-                  setTabs((prev) =>
-                    prev.map((t) =>
-                      t.id === activeTab.id
-                        ? {
-                            ...t,
-                            content: latest,
-                            savedContent: latest,
-                            mtimeMs: latestMtime,
-                            sourceEncoding: latestEncoding,
-                            encodingBannerDismissed:
-                              latestEncoding && latestEncoding !== 'utf-8' ? false : t.encodingBannerDismissed,
-                            externalConflict: null,
-                            externalConflictMtimeMs: null,
-                            externalConflictEncoding: null,
-                          }
-                        : t
-                    )
-                  );
-                  pushToast(msg.conflict.reloaded);
-                }}
+                onClick={reloadConflict}
               >
                 {msg.conflict.reload}
               </button>
@@ -2049,6 +2054,9 @@ export const App: React.FC = () => {
                 }}
               >
                 {msg.conflict.keepLocal}
+              </button>
+              <button type="button" className="icon-btn" data-action="save-draft" onClick={handleSaveAs}>
+                {msg.conflict.saveDraft}
               </button>
             </div>
           </div>
@@ -2110,6 +2118,30 @@ export const App: React.FC = () => {
             />
           )}
 
+          {slidesMode ? (
+            <Suspense fallback={<div className="rich-editor-loading">{slideMsg.loading}</div>}>
+              <SlideWorkspace
+                key={activeTab.id}
+                tabId={activeTab.id}
+                value={activeTab.content}
+                language={settings.language}
+                dirPath={activeTab.dirPath}
+                initialCursor={slideCursors.current.get(activeTab.id) ?? 0}
+                rememberCursor={cursor => slideCursors.current.set(activeTab.id, cursor)}
+                getTabContent={getTabContent}
+                onChange={handleContentChange}
+                findQuery={findQuery}
+                findIndex={findIndex}
+                onFindMatchCount={handleFindMatchCount}
+                onSaveImages={saveImagesForActiveTab}
+                onPickImages={handlePickAndSaveImages}
+                onClearDragOverlay={clearDragOverlay}
+                onNewDeck={handleNewBlankTab}
+                onExport={handleExportPdf}
+                exporting={isExporting}
+              />
+            </Suspense>
+          ) : (
           <div className={`panes ${settings.viewMode}`}>
             {showEditor &&
               (settings.viewMode === 'edit' && settings.editorMode === 'wysiwyg' ? (
@@ -2187,6 +2219,7 @@ export const App: React.FC = () => {
               />
             )}
           </div>
+          )}
 
           {showOutlineRail && (
             <OutlinePanel
@@ -2240,7 +2273,7 @@ export const App: React.FC = () => {
       <CommandPalette
         open={paletteOpen}
         isMac={isMac}
-        settings={settings}
+        settings={viewSettings}
         customThemes={customThemes}
         tabs={tabs}
         activeTabId={activeTab.id}
@@ -2262,7 +2295,7 @@ export const App: React.FC = () => {
         onExportPdf={handleExportPdf}
         onExportHtml={handleExportHtml}
         onExportPng={handleExportPng}
-        onUpdateSettings={updateSettings}
+        onUpdateSettings={updateView}
       />
       </div>
     </>

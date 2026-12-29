@@ -307,6 +307,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       { id: 'read', label: msg.modes.read },
       { id: 'split', label: msg.modes.split },
       { id: 'edit', label: msg.modes.edit },
+      { id: 'slides', label: msg.modes.slides },
     ];
     for (const m of modes) {
       items.push({

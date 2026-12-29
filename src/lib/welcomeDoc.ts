@@ -17,6 +17,7 @@ Folio 是一款本地优先的 Markdown 桌面阅读与编辑工具。界面克�
 - [x] **无边框大纲标尺**：右侧目录随阅读进度自动追踪当前章节，点击平滑定位
 - [x] **完整离线排版**：支持代码高亮、LaTeX 数学公式、Mermaid 图表与本地相对路径图片
 - [x] **印刷级排版控制**：内置 \`Source Serif 4\` 与 \`Figtree\` 字体，提供 4 套暖色纸张与深炭主题，支持中英双语切换
+- [x] **演示模式**　在顶部点「演示」试用四页示例。用独占一行的 \`---\` 分页，按 \`F5\` 放映，或导出 16∶9 PDF。
 - [x] **高保真导出**：导出保留完整排版与公式图表的 PDF 或独立单文件 HTML
 
 ## 代码排版
@@ -92,6 +93,7 @@ Folio is a local-first desktop Markdown reader and editor designed with editoria
 - [x] **Borderless Outline Rail**: Scroll-synced right-hand outline tracks your active section for instant navigation
 - [x] **Complete Offline Rendering**: Bundled syntax highlighting, KaTeX math, Mermaid diagrams with lightbox zoom, and relative local images
 - [x] **Editorial Typography**: Bundled \`Source Serif 4\` and \`Figtree\` fonts, 4 paper-inspired light & dark themes, and instant English / Chinese UI switching
+- [x] **Slides** opens a four-slide example from this guide. Type \`---\` on its own line to separate slides. Press \`F5\` to present or export a 16∶9 PDF.
 - [x] **Publication-Grade Export**: Export high-fidelity PDF or self-contained single-file HTML preserving equations and diagrams
 
 ## Code Typography

@@ -55,6 +55,8 @@ export interface Messages {
     splitTitle: string;
     edit: string;
     editTitle: string;
+    slides: string;
+    slidesTitle: string;
     viewModeAria: string;
     visual: string;
     visualTitle: string;
@@ -295,7 +297,11 @@ export interface Messages {
     message: string;
     reload: string;
     reloaded: string;
+    reloadCancelled: string;
+    recovery: (path: string) => string;
     keepLocal: string;
+    saveDraft: string;
+    chooseOtherPath: string;
     confirmOverwrite: (title: string) => string;
   };
   encoding: {
@@ -365,6 +371,8 @@ const ZH_CN: Messages = {
     splitTitle: '分屏预览',
     edit: '编辑',
     editTitle: '排版与源码编辑',
+    slides: '演示',
+    slidesTitle: '制作和放映 Markdown 幻灯片',
     viewModeAria: '视图模式',
     visual: '排版',
     visualTitle: '所见即所得排版编辑',
@@ -634,7 +642,11 @@ const ZH_CN: Messages = {
     message: '磁盘文件已由外部程序更新。',
     reload: '重新加载',
     reloaded: '已重新加载',
+    reloadCancelled: '读取期间内容有变，已保留当前编辑。请重新确认。',
+    recovery: (path) => `保存时文件再次变化，外部版本已保留在\n${path}\n\n要在文件夹中查看吗？`,
     keepLocal: '保留本地',
+    saveDraft: '另存草稿',
+    chooseOtherPath: '请选择其他文件名，以保留磁盘上的版本。',
     confirmOverwrite: (title) =>
       `「${title}」在磁盘上已被外部程序修改。继续保存将覆盖外部版本，确定覆盖吗？`,
   },
@@ -706,6 +718,8 @@ const EN: Messages = {
     splitTitle: 'Split preview',
     edit: 'Edit',
     editTitle: 'Visual & source editing',
+    slides: 'Slides',
+    slidesTitle: 'Edit and present Markdown slides',
     viewModeAria: 'View mode',
     visual: 'Visual',
     visualTitle: 'WYSIWYG visual editing',
@@ -838,7 +852,7 @@ const EN: Messages = {
   status: {
     revealTooltip: (p) => `${p} (click to reveal in Explorer)`,
     liveWatchTooltip: 'Live file watching active',
-    sampleDoc: 'Welcome Guide',
+    sampleDoc: 'Example document',
     draft: 'Draft',
     wordCount: (n) => `${n.toLocaleString()} ${n === 1 ? 'word' : 'words'}`,
     readingTime: (m) => `${m} min read`,
@@ -975,7 +989,11 @@ const EN: Messages = {
     message: 'This file was modified externally on disk.',
     reload: 'Reload',
     reloaded: 'Reloaded from disk',
+    reloadCancelled: 'The document changed during reload. Your edits were kept. Please check again.',
+    recovery: (path) => `The file changed during save. The external version was kept at\n${path}\n\nShow it in its folder?`,
     keepLocal: 'Keep Local',
+    saveDraft: 'Save Draft As…',
+    chooseOtherPath: 'Choose a different name to keep the version on disk.',
     confirmOverwrite: (title) =>
       `"${title}" was modified externally on disk. Saving now will overwrite the external changes. Overwrite anyway?`,
   },

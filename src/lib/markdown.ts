@@ -435,15 +435,25 @@ function createMarkdownEngine(): InstanceType<typeof MarkdownIt> {
 
 const mdEngine = createMarkdownEngine();
 
+// Source maps retain block boundaries without running highlighting, KaTeX or HTML rendering.
+export type MarkdownReferences = Record<string, { href: string; title: string }>;
+
+export function parseMarkdownBlocks(source: string, env: { references?: MarkdownReferences } = {}) {
+  return mdEngine.parse(source, env);
+}
+
 export function renderMarkdown(
   source: string,
   dirPath: string | null = null,
-  language: Language = 'zh-CN'
+  language: Language = 'zh-CN',
+  references?: MarkdownReferences
 ): RenderedMarkdown {
   const env: RenderEnv = {
     toc: [],
     slugCounter: new Map<string, number>(),
     language,
+    // An image or link can be defined on a different presentation page.
+    references: references && Object.assign(Object.create(null), references),
   };
 
   const rawRendered = mdEngine.render(source, env);
@@ -498,6 +508,10 @@ export function renderMarkdown(
     ALLOWED_URI_REGEXP: SAFE_URI_REGEXP,
   });
 
+  return { html: sanitized, toc, ...markdownStats(source) };
+}
+
+export function markdownStats(source: string) {
   // Compute word / char count (CJK + Latin words)
   const plainText = source
     .replace(/```[\s\S]*?```/g, ' ')
@@ -514,8 +528,6 @@ export function renderMarkdown(
   const readingMinutes = Math.max(1, Math.ceil(wordCount / 320));
 
   return {
-    html: sanitized,
-    toc,
     wordCount,
     charCount,
     readingMinutes,

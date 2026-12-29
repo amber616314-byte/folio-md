@@ -2,6 +2,7 @@ import MarkdownIt from 'markdown-it';
 import taskLists from 'markdown-it-task-lists';
 import DOMPurify from 'dompurify';
 import TurndownService from 'turndown';
+import { DOMSerializer, type Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { formatMarkdownImage, toFolioFileUrl } from './editorImages';
 import { SAFE_URI_REGEXP, mathPlugin, resolveLocalPath } from './markdown';
 
@@ -152,12 +153,37 @@ function createEditorMarkdownParser(): InstanceType<typeof MarkdownIt> {
   });
   md.renderer.rules.editor_reference = (tokens, idx) => sourceInline(tokens[idx].content);
 
+  // Let markdown-it find the closing run, but keep the optional padding it normally discards.
+  md.inline.ruler.before('backticks', 'editor_code_span', (state, silent) => {
+    const start = state.pos;
+    if (silent || state.src[start] !== '`' || !/[` ]/.test(state.src[start + 1])) return false;
+    md.inline.skipToken(state);
+    const raw = state.src.slice(start, state.pos);
+    const marker = raw.match(/^`+/)![0];
+    if (state.pos > state.posMax || raw.length <= marker.length * 2 || !raw.endsWith(marker)) {
+      state.pos = start;
+      return false;
+    }
+    const body = raw.slice(marker.length, -marker.length).replace(/\n/g, ' ');
+    const padded = body.startsWith(' ') && body.endsWith(' ') && /[^ ]/.test(body);
+    const token = state.push('code_inline', 'code', 0);
+    token.markup = marker;
+    token.content = padded ? body.slice(1, -1) : body;
+    token.attrSet('data-markdown-delimiter', marker);
+    if (padded) token.attrSet('data-markdown-padded', 'true');
+    return true;
+  });
+
   // Capture authored inline HTML before task lists generate their checkbox markup.
   md.core.ruler.before('github-task-lists', 'editor_inline_source', (state) => {
     for (const block of state.tokens) {
+      // ProseMirror needs a text container even for a tight list item containing only spaces in code.
+      if (block.type === 'paragraph_open' || block.type === 'paragraph_close') block.hidden = false;
       for (const child of block.children || []) {
         if (child.type === 'html_inline') {
           child.type = 'editor_inline_source';
+        } else if (child.type === 'text_special' && child.info === 'entity') {
+          child.type = 'editor_entity';
         } else if (child.type === 'text_special' && child.info === 'escape') {
           child.type = 'editor_inline_source';
           child.content = child.markup;
@@ -166,6 +192,11 @@ function createEditorMarkdownParser(): InstanceType<typeof MarkdownIt> {
     }
   });
   md.renderer.rules.editor_inline_source = (tokens, idx) => sourceInline(tokens[idx].content);
+  md.renderer.rules.editor_entity = (tokens, idx) => {
+    const { markup, content } = tokens[idx];
+    if (/[\r\n]/.test(content)) return sourceInline(markup);
+    return `<span data-markdown-entity="${md.utils.escapeHtml(markup)}">${md.utils.escapeHtml(content)}</span>`;
+  };
 
   const defaultImage =
     md.renderer.rules.image ||
@@ -193,13 +224,17 @@ function createEditorMarkdownParser(): InstanceType<typeof MarkdownIt> {
 
 const editorMdParser = createEditorMarkdownParser();
 
-/**
- * Converts markdown-it task lists (`ul.contains-task-list > li.task-list-item`)
- * into TipTap's native `ul[data-type="taskList"] > li[data-type="taskItem"][data-checked]` HTML.
- */
-function normalizeTaskListsForTipTap(html: string): string {
+function normalizeEditorHtml(html: string): string {
   const doc = new DOMParser().parseFromString(html, 'text/html');
 
+  // TipTap strips standalone newline text nodes when loading its initial HTML.
+  doc.querySelectorAll('pre > code').forEach((code) => {
+    if (code.textContent?.startsWith('\n') && !code.textContent.trim()) {
+      code.innerHTML = code.innerHTML.replace(/\n/g, '<br>');
+    }
+  });
+
+  // Convert markdown-it checkboxes to TipTap task nodes, including mixed lists.
   doc.querySelectorAll('ul.contains-task-list').forEach((list) => {
     if (Array.from(list.children).every((li) => li.classList.contains('task-list-item'))) {
       list.setAttribute('data-type', 'taskList');
@@ -243,7 +278,7 @@ function normalizeTaskListsForTipTap(html: string): string {
 export function markdownToEditorHtml(source: string, dirPath: string | null = null): string {
   if (!source) return '';
   const rawHtml = editorMdParser.render(source, { dirPath });
-  const normalized = normalizeTaskListsForTipTap(rawHtml);
+  const normalized = normalizeEditorHtml(rawHtml);
 
   return DOMPurify.sanitize(normalized, {
     ADD_ATTR: ['data-type', 'data-checked', 'data-orig-src', 'colspan', 'rowspan', 'style'],
@@ -280,6 +315,19 @@ function createMarkdownSerializer(): TurndownService {
       return (node as Element).getAttribute('data-markdown-source') === 'block'
         ? '\n\n' + text + '\n\n'
         : text;
+    },
+  });
+
+  td.addRule('codeSpan', {
+    filter: (node) => node.nodeName === 'CODE' && node.hasAttribute('data-markdown-delimiter'),
+    replacement: (content, node) => {
+      let delimiter = node.getAttribute('data-markdown-delimiter') || '';
+      if (!/^`+$/.test(delimiter)) delimiter = '`';
+      const runs = new Set(content.match(/`+/g));
+      while (runs.has(delimiter)) delimiter += '`';
+      const padded = node.hasAttribute('data-markdown-padded') || (content.startsWith(' ') && content.endsWith(' '));
+      const space = (padded && /[^ ]/.test(content)) || /^`|`$/.test(content) ? ' ' : '';
+      return delimiter + space + content + space + delimiter;
     },
   });
 
@@ -334,14 +382,15 @@ function createMarkdownSerializer(): TurndownService {
       const langMatch = className.match(/(?:^|\s)language-([^\s]+)/);
       const opening = node.getAttribute('data-markdown-fence')?.match(/^(`{3,}|~{3,})([^\r\n]*)$/);
       const info = opening?.[2] ?? langMatch?.[1] ?? '';
-      const rawCode = (codeEl.textContent || '').replace(/\n$/, '');
+      const rawCode = codeEl.textContent || '';
       const marker = opening?.[1][0] ?? '`';
       let length = opening?.[1].length ?? 3;
       for (const run of rawCode.match(marker === '~' ? /~+/g : /`+/g) || []) {
         length = Math.max(length, run.length + 1);
       }
       const fence = marker.repeat(length);
-      return `\n\n${fence}${info}\n${rawCode}\n${fence}\n\n`;
+      const body = rawCode && !rawCode.endsWith('\n') ? rawCode + '\n' : rawCode;
+      return `\n\n${fence}${info}\n${body}${fence}\n\n`;
     },
   });
 
@@ -460,30 +509,33 @@ function createMarkdownSerializer(): TurndownService {
 
 const markdownSerializer = createMarkdownSerializer();
 
-/**
- * Extracts leading YAML frontmatter (`---\n...\n---`) so WYSIWYG editing only parses
- * the Markdown body and preserves the exact frontmatter bytes untouched on save.
- */
-export function splitYamlFrontmatter(source: string): { frontmatter: string; body: string } {
-  const match = source.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n)*/);
-  if (!match) return { frontmatter: '', body: source };
-  const inner = match[1];
-  // Support ASCII, Unicode (e.g. Chinese 标题/标签), and quoted YAML keys while rejecting plain prose HRs
-  const yamlKeyLine = /^[ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+'|[^:\s#][^:\r\n]*?)[ \t]*:(?:[ \t]+.*|[ \t]*)$/m;
-  if (!yamlKeyLine.test(inner)) {
-    return { frontmatter: '', body: source };
-  }
-  return {
-    frontmatter: match[0],
-    body: source.slice(match[0].length),
-  };
-}
-
-/**
- * Serializes TipTap's editor HTML cleanly back into standard GFM Markdown.
- */
-export function editorHtmlToMarkdown(html: string): string {
-  const md = markdownSerializer.turndown(html);
+export function editorDocToMarkdown(doc: ProseMirrorNode): string {
+  const fragment = DOMSerializer.fromSchema(doc.type.schema).serializeFragment(doc.content);
+  // Adjacent equal marks can merge. Restore only the characters that still match the authored entity.
+  fragment.querySelectorAll('span[data-markdown-entity]').forEach((span) => {
+    const raw = span.getAttribute('data-markdown-entity') || '';
+    if (!/^&(?:[a-z][a-z0-9]*|#(?:\d+|x[\da-f]+));$/i.test(raw)) return;
+    const decoded = editorMdParser.utils.unescapeAll(raw);
+    if (decoded && decoded !== raw) span.replaceWith((span.textContent || '').replaceAll(decoded, () => raw));
+  });
+  // Turndown drops blank nodes and their blank ancestors before matching custom rules.
+  // A void element keeps those nodes meaningful without altering code text or the editor DOM.
+  fragment.querySelectorAll('code').forEach((code) => {
+    if (!code.textContent?.trim()) code.append(document.createElement('wbr'));
+    const gap = code.nextSibling;
+    if (gap?.nodeType !== Node.TEXT_NODE || gap.nextSibling?.nodeName !== 'CODE') return;
+    // Keep spacing between consecutive code spans without treating the intervening prose as code.
+    const parts = (gap.textContent || '').split(/([ \t]{2,}|\t)/);
+    if (parts.length === 1) return;
+    gap.replaceWith(...parts.map((part, index) => {
+      if (index % 2 === 0) return part;
+      const spaces = document.createElement('code');
+      spaces.setAttribute('data-markdown-source', 'inline');
+      spaces.append(part, document.createElement('wbr'));
+      return spaces;
+    }));
+  });
+  const md = markdownSerializer.turndown(fragment);
   const normalized = md.trimEnd();
   return normalized ? `${normalized}\n` : '';
 }

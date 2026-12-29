@@ -7,6 +7,7 @@ pub async fn export_document(
     file_path: PathBuf,
     html: String,
     format: String,
+    slides: bool,
 ) -> Result<bool, String> {
     if !file_path
         .extension()
@@ -21,7 +22,8 @@ pub async fn export_document(
         } else {
             #[cfg(windows)]
             {
-                webview::render(&app, &html, &format).map_err(|e| e.to_string())?
+                webview::render(&app, &html, &format, slides && format == "pdf")
+                    .map_err(|e| e.to_string())?
             }
             #[cfg(not(windows))]
             {
@@ -81,7 +83,12 @@ mod webview {
         Ok(serde_json::from_str(&receive.recv_timeout(TIMEOUT)??)?)
     }
 
-    fn print_pdf(view: &WebviewWindow, path: &Path, landscape: bool) -> Result<Vec<u8>> {
+    fn print_pdf(
+        view: &WebviewWindow,
+        path: &Path,
+        landscape: bool,
+        slides: bool,
+    ) -> Result<Vec<u8>> {
         let (send, receive) = mpsc::channel();
         let destination = HSTRING::from(path.as_os_str());
         view.with_webview(move |native| unsafe {
@@ -95,11 +102,20 @@ mod webview {
                     .environment()
                     .cast::<ICoreWebView2Environment6>()?
                     .CreatePrintSettings()?;
-                settings.SetPageWidth(210.0 / 25.4)?;
-                settings.SetPageHeight(297.0 / 25.4)?;
                 settings.SetShouldPrintBackgrounds(true)?;
-                if landscape {
-                    settings.SetOrientation(COREWEBVIEW2_PRINT_ORIENTATION_LANDSCAPE)?;
+                if slides {
+                    settings.SetPageWidth(1280.0 / 96.0)?;
+                    settings.SetPageHeight(720.0 / 96.0)?;
+                    settings.SetMarginTop(0.)?;
+                    settings.SetMarginBottom(0.)?;
+                    settings.SetMarginLeft(0.)?;
+                    settings.SetMarginRight(0.)?;
+                } else {
+                    settings.SetPageWidth(210.0 / 25.4)?;
+                    settings.SetPageHeight(297.0 / 25.4)?;
+                    if landscape {
+                        settings.SetOrientation(COREWEBVIEW2_PRINT_ORIENTATION_LANDSCAPE)?;
+                    }
                 }
                 native
                     .controller()
@@ -117,7 +133,12 @@ mod webview {
         Ok(fs::read(path)?)
     }
 
-    pub fn render(app: &AppHandle, html: &str, format: &str) -> Result<(Vec<u8>, bool)> {
+    pub fn render(
+        app: &AppHandle,
+        html: &str,
+        format: &str,
+        slides: bool,
+    ) -> Result<(Vec<u8>, bool)> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("document.html");
         if !html.contains("<head>") {
@@ -130,7 +151,10 @@ mod webview {
         let url = url::Url::from_file_path(&file).map_err(|_| "Invalid export path")?;
         let (send, loaded) = mpsc::channel();
         let view = WebviewWindowBuilder::new(app, "print", WebviewUrl::External(url.clone()))
-            .inner_size(760., 900.)
+            .inner_size(
+                if slides { 1280. } else { 760. },
+                if slides { 720. } else { 900. },
+            )
             .visible(false)
             .focused(false)
             .on_navigation(move |target| *target == url)
@@ -142,6 +166,19 @@ mod webview {
             .build()?;
         let capture = || -> Result<(Vec<u8>, bool)> {
             loaded.recv_timeout(TIMEOUT)?;
+            if slides {
+                let missing = devtools(
+                    &view,
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "Array.from(document.images).some(i => !i.complete || !i.naturalWidth)",
+                        "returnByValue": true
+                    }),
+                )?;
+                if missing["result"]["value"] != false {
+                    return Err("Could not load a slide image".into());
+                }
+            }
             let size = devtools(
                 &view,
                 "Runtime.evaluate",
@@ -158,6 +195,7 @@ mod webview {
                     &view,
                     &dir.path().join("document.pdf"),
                     html.contains("data-pdf-landscape=\"true\""),
+                    slides,
                 )?;
                 return Ok((pdf, false));
             }

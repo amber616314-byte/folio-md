@@ -67,7 +67,7 @@ let watchedFilePath = null;
 let folderWatcher = null;
 let watchedFolderPath = null;
 let watchedFolderIsLarge = false;
-let selfWriteGuard = new Map(); // filePath -> timestamp
+const selfWriteGuard = new Map(); // filePath -> most recent unobserved save
 let pendingInitialPath = extractPathFromArgv(process.argv);
 let currentLanguage = 'en';
 let downloadedUpdate = null; // { version, installerPath }
@@ -269,11 +269,49 @@ function hashBuffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
+const LINK_UNAVAILABLE = new Set(['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM', 'EACCES', 'EXDEV', 'EINVAL', 'EMLINK']);
+
+async function replaceDocument(tmpPath, filePath, expected) {
+  // Keep the original inode reachable through the last check and rename.
+  // In-place writes in that narrow interval can then be returned to the user.
+  const recovery = path.join(path.dirname(filePath), 'Folio-Recovered-' + crypto.randomUUID() + path.extname(filePath));
+  let linked = false;
+  try {
+    await fs.promises.link(filePath, recovery);
+    linked = true;
+  } catch (err) {
+    if (!LINK_UNAVAILABLE.has(err.code)) throw err;
+  }
+
+  try {
+    const unchanged = (await fs.promises.readFile(filePath)).equals(expected.bytes);
+    const stat = await fs.promises.stat(filePath);
+    if (!unchanged || stat.dev !== expected.stat.dev || stat.ino !== expected.stat.ino ||
+        stat.size !== expected.size || stat.mtimeMs !== expected.mtimeMs) {
+      throw Object.assign(new Error('Document changed during save'), { code: 'ESTALE' });
+    }
+    await fs.promises.rename(tmpPath, filePath);
+  } catch (err) {
+    if (linked) await fs.promises.unlink(recovery);
+    throw err;
+  }
+
+  if (linked) {
+    try {
+      if (!(await fs.promises.readFile(recovery)).equals(expected.bytes)) return recovery;
+      await fs.promises.unlink(recovery);
+    } catch (err) {
+      // The new file is already committed. Retain any unverified copy.
+      if (err.code !== 'ENOENT') return recovery;
+    }
+  }
+}
+
 /**
  * Atomic same-directory write (temp file -> fsync -> rename) so a mid-write crash or I/O error
  * can never truncate or corrupt an existing document on disk.
  */
-async function atomicWriteFile(filePath, data, { createOnly = false } = {}) {
+async function atomicWriteFile(filePath, data, { createOnly = false, expected } = {}) {
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf-8');
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
@@ -291,7 +329,7 @@ async function atomicWriteFile(filePath, data, { createOnly = false } = {}) {
       try {
         await fs.promises.link(tmpPath, filePath);
       } catch (err) {
-        if (!['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM', 'EXDEV', 'EINVAL'].includes(err.code)) throw err;
+        if (!LINK_UNAVAILABLE.has(err.code)) throw err;
         // Some removable drives lack hard links. Only the temporary path is safe to unlink on failure.
         handle = await fs.promises.open(filePath, 'wx');
         await handle.writeFile(buf);
@@ -300,10 +338,11 @@ async function atomicWriteFile(filePath, data, { createOnly = false } = {}) {
         handle = null;
       }
       await fs.promises.unlink(tmpPath).catch(() => {});
+    } else if (expected) {
+      return await replaceDocument(tmpPath, filePath, expected);
     } else {
       await fs.promises.rename(tmpPath, filePath);
     }
-    return buf;
   } catch (err) {
     if (handle) {
       await handle.close().catch(() => {});
@@ -1168,13 +1207,14 @@ ipcMain.handle('file:open-dialog', async () => {
   return result.filePaths;
 });
 
-async function readDiskSnapshot(filePath) {
+async function readDiskSnapshot(filePath, includeRaw = false) {
   const file = await fs.promises.open(filePath, 'r');
   try {
-    const decoded = decodeFileBuffer(await file.readFile());
+    const bytes = await file.readFile();
+    const decoded = decodeFileBuffer(bytes);
     if (decoded.content.includes('\0')) throw new Error(getMainStrings().invalidDocument);
     const stat = await file.stat();
-    return { ...decoded, mtimeMs: stat.mtimeMs, size: stat.size };
+    return { ...decoded, mtimeMs: stat.mtimeMs, size: stat.size, ...(includeRaw && { bytes, stat }) };
   } finally {
     await file.close();
   }
@@ -1209,24 +1249,31 @@ function diskConflict(disk, encodingChanged = false) {
 
 ipcMain.handle('file:write', async (_event, {
   filePath, content, lineEnding, hasBom, expectedMtimeMs, expectedSavedContent, expectedEncoding,
-  expectedExists, confirmedDiskContent, confirmedDiskEncoding, force,
+  expectedExists, expectedLineEnding, expectedHasBom,
+  confirmedDiskContent, confirmedDiskEncoding, confirmedDiskLineEnding, confirmedDiskHasBom, force,
 }) => {
   if (!isTextDocument(filePath)) return { ok: false, error: getMainStrings().invalidDocument };
   try {
     const normalizedContent = String(content ?? '').replace(/\r\n/g, '\n');
     if (normalizedContent.includes('\0')) return { ok: false, error: getMainStrings().invalidDocument };
-    const createOnly = expectedExists === false;
-    if (!createOnly && (expectedExists || fs.existsSync(filePath))) {
-      let diskDecoded;
+    let diskDecoded;
+    if (expectedExists !== false) {
       try {
-        diskDecoded = await readDiskSnapshot(filePath);
+        diskDecoded = await readDiskSnapshot(filePath, true);
       } catch (err) {
-        if (err.code === 'ENOENT') return { ok: false, missingOnDisk: true };
-        throw err;
+        if (err.code !== 'ENOENT') throw err;
+        if (expectedExists) return { ok: false, missingOnDisk: true };
       }
-      if (force && typeof confirmedDiskContent === 'string') {
+    }
+    if (diskDecoded) {
+      const confirmed = force && typeof confirmedDiskContent === 'string';
+      const eol = confirmed ? confirmedDiskLineEnding : expectedLineEnding;
+      const bom = confirmed ? confirmedDiskHasBom : expectedHasBom;
+      const formatChanged = (eol && diskDecoded.content.includes('\n') && diskDecoded.lineEnding !== eol) ||
+        (typeof bom === 'boolean' && diskDecoded.hasBom !== bom);
+      if (confirmed) {
         const encMismatch = confirmedDiskEncoding && diskDecoded.encoding !== confirmedDiskEncoding;
-        if (diskDecoded.content !== confirmedDiskContent.replace(/\r\n/g, '\n') || encMismatch) {
+        if (diskDecoded.content !== confirmedDiskContent.replace(/\r\n/g, '\n') || encMismatch || formatChanged) {
           return diskConflict(diskDecoded);
         }
       } else {
@@ -1237,21 +1284,26 @@ ipcMain.handle('file:write', async (_event, {
         const changed = typeof normalizedExpected === 'string'
           ? diskDecoded.content !== normalizedExpected
           : typeof expectedMtimeMs === 'number' && diskDecoded.mtimeMs !== expectedMtimeMs;
-        if (changed && diskDecoded.content !== normalizedContent) return diskConflict(diskDecoded);
+        if (formatChanged || (changed && diskDecoded.content !== normalizedContent)) return diskConflict(diskDecoded);
       }
     }
 
     const outBuf = encodeUtf8Buffer(normalizedContent, lineEnding, hasBom);
+    let recoveryPath;
     try {
-      await atomicWriteFile(filePath, outBuf, { createOnly });
+      recoveryPath = await atomicWriteFile(filePath, outBuf, { createOnly: !diskDecoded, expected: diskDecoded });
     } catch (err) {
-      if (createOnly && err.code === 'EEXIST') return diskConflict(await readDiskSnapshot(filePath));
+      if (err.code === 'ESTALE' || (!diskDecoded && err.code === 'EEXIST')) {
+        const latest = await readDiskSnapshot(filePath);
+        return diskConflict(latest, !force && expectedEncoding && latest.encoding !== expectedEncoding && latest.encoding !== 'utf-8');
+      }
       throw err;
     }
     selfWriteGuard.set(filePath, { ts: Date.now(), hash: hashBuffer(outBuf) });
     const stat = await fs.promises.stat(filePath);
-    return { ok: true, filePath, mtimeMs: stat.mtimeMs };
+    return { ok: true, filePath, mtimeMs: stat.mtimeMs, ...(recoveryPath && { recoveryPath }) };
   } catch (err) {
+    if (err.code === 'ENOENT' && expectedExists) return { ok: false, missingOnDisk: true };
     return { ok: false, error: err.message || getMainStrings().writeFailed };
   }
 });
@@ -1381,20 +1433,25 @@ ipcMain.handle('watch:file', async (_event, filePath) => {
   stopFileWatcher();
   if (!isTextDocument(filePath) || !fs.existsSync(filePath)) return false;
 
-  watchedFilePath = filePath;
   let timer = null;
   try {
-    fileWatcher = fs.watch(filePath, () => {
+    // File watchers on Unix can remain attached to the previous inode after a save.
+    const key = name => process.platform === 'linux' ? name : name.normalize().toLowerCase();
+    const target = key(path.basename(filePath));
+    const watcher = fs.watch(path.dirname(filePath), (_event, name) => {
+      if (fileWatcher !== watcher || (name && key(name) !== target)) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(async () => {
         try {
-          const rawBuf = await fs.promises.readFile(filePath);
+          const decoded = await readDiskSnapshot(filePath, true);
+          if (fileWatcher !== watcher) return;
           const lastSelf = selfWriteGuard.get(filePath);
-          if (lastSelf && Date.now() - lastSelf.ts < 1500 && hashBuffer(rawBuf) === lastSelf.hash) {
+          // Once a different write has been observed, even a quick revert to
+          // our last bytes is a new version that can resolve a live conflict.
+          selfWriteGuard.delete(filePath);
+          if (lastSelf && Date.now() - lastSelf.ts < 1500 && hashBuffer(decoded.bytes) === lastSelf.hash) {
             return;
           }
-          const decoded = decodeFileBuffer(rawBuf);
-          const stat = await fs.promises.stat(filePath);
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('file:external-change', {
               filePath,
@@ -1402,7 +1459,7 @@ ipcMain.handle('watch:file', async (_event, filePath) => {
               encoding: decoded.encoding,
               lineEnding: decoded.lineEnding,
               hasBom: decoded.hasBom,
-              mtimeMs: stat.mtimeMs,
+              mtimeMs: decoded.mtimeMs,
             });
           }
         } catch {
@@ -1410,6 +1467,12 @@ ipcMain.handle('watch:file', async (_event, filePath) => {
         }
       }, 220);
     });
+    watcher.once('close', () => clearTimeout(timer));
+    watcher.once('error', () => {
+      if (fileWatcher === watcher) stopFileWatcher();
+    });
+    fileWatcher = watcher;
+    watchedFilePath = filePath;
     return true;
   } catch {
     return false;
@@ -1547,7 +1610,7 @@ function createHardenedExportWindow({ width, height, useContentSize = false }) {
   return win;
 }
 
-ipcMain.handle('export:pdf', async (_event, { html, defaultName }) => {
+ipcMain.handle('export:pdf', async (_event, { html, defaultName, slides = false }) => {
   if (!mainWindow) return { ok: false, canceled: true };
   const t = getMainStrings();
   const saveResult = await dialog.showSaveDialog(mainWindow, {
@@ -1567,8 +1630,8 @@ ipcMain.handle('export:pdf', async (_event, { html, defaultName }) => {
   try {
     await fs.promises.writeFile(tmpPath, hardenedHtml, 'utf-8');
     printWin = createHardenedExportWindow({
-      width: useLandscape ? 1123 : 960,
-      height: useLandscape ? 794 : 1200,
+      width: slides ? 1280 : useLandscape ? 1123 : 960,
+      height: slides ? 720 : useLandscape ? 794 : 1200,
     });
     printWin.webContents.on('will-navigate', (event, targetUrl) => {
       if (targetUrl !== tmpFileUrl) event.preventDefault();
@@ -1577,7 +1640,17 @@ ipcMain.handle('export:pdf', async (_event, { html, defaultName }) => {
     await printWin.webContents.executeJavaScript('document.fonts ? document.fonts.ready : Promise.resolve()');
     await new Promise((r) => setTimeout(r, 250));
 
-    const pdfBuffer = await printWin.webContents.printToPDF({
+    if (slides) {
+      const missing = await printWin.webContents.executeJavaScript(
+        'Array.from(document.images).some(image => !image.complete || !image.naturalWidth)'
+      );
+      if (missing) throw new Error(t.exportPdfFailed);
+    }
+    const pdfBuffer = await printWin.webContents.printToPDF(slides ? {
+      printBackground: true,
+      preferCSSPageSize: true,
+      margins: { top: 0, bottom: 0, left: 0, right: 0 },
+    } : {
       printBackground: true,
       pageSize: 'A4',
       landscape: useLandscape,

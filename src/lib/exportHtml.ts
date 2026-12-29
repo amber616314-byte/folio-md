@@ -8,7 +8,7 @@ import { fromBase64 } from './markdown';
 import { renderMermaidSafe } from './mermaidRuntime';
 import type { AppSettings, BuiltInThemeId, InstalledCustomTheme, ThemeId } from '../types';
 
-const EXPORT_OFFLINE_CSP =
+export const EXPORT_OFFLINE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src file: data: blob:; font-src file: data:; script-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; connect-src 'none'; media-src 'none'; base-uri 'none'; form-action 'none';";
 
 const EXPORT_STANDALONE_HTML_CSP =
@@ -22,7 +22,7 @@ const EXPORT_URI_REGEXP =
  * Explicitly forbids script/iframe/object/embed/form/base/meta/link and all inline event handlers,
  * while preserving KaTeX MathML and Mermaid's strict-sanitized SVG diagrams.
  */
-function sanitizeExportBodyHtml(root: HTMLElement): string {
+export function sanitizeExportBodyHtml(root: HTMLElement): string {
   const savedMermaidSvgs: string[] = [];
   const canvases = Array.from(root.querySelectorAll<HTMLElement>('.mermaid-canvas'));
   canvases.forEach((canvas) => {
@@ -76,7 +76,7 @@ function sanitizeExportBodyHtml(root: HTMLElement): string {
   return container.innerHTML;
 }
 
-function escapeHtml(str: string): string {
+export function escapeHtml(str: string): string {
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
@@ -112,7 +112,7 @@ async function ensureMermaidRendered(root: HTMLElement, exportTheme: ThemeId): P
     const b64 = el.getAttribute('data-mermaid-b64') || '';
     const code = fromBase64(b64);
     try {
-      const svg = await renderMermaidSafe(`folio-export-mmd-${runId}-${i}`, code, exportTheme);
+      const svg = await renderMermaidSafe(`folio-export-mmd-${runId}-${i}`, code, exportTheme, true);
       el.innerHTML = svg;
     } catch {
       // Leave graceful fallback if user's diagram syntax is invalid

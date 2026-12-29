@@ -46,6 +46,32 @@ module.exports = async function testRichRoundtrip(evalJS, sleep) {
     '',
     'Press <kbd>Ctrl</kbd>.',
     '',
+    '输入 `printf("a  b")` 与 &lt;kbd&gt;Ctrl&lt;/kbd&gt;',
+    '',
+    '`a   b` `  ` `a ` and ` b`, &#60;section&#x3E; &amp; &amp;lt;',
+    '',
+    '` a `   `` b   c ``  and  `` `literal` `` with `a\tb`.',
+    '',
+    '`  `',
+    '',
+    '- `  `',
+    '',
+    '> ```rb',
+    '> ```',
+    '',
+    '```js',
+    '```',
+    '',
+    '```sh',
+    '',
+    '```',
+    '',
+    '~~~python',
+    '  ',
+    '~~~',
+    '',
+    'Copy &copy; &amp;&amp; &#32;&nbsp; and *A &amp; B*. &#10; &Tab;',
+    '',
     '> [!NOTE]',
     '> First line',
     '',
@@ -81,6 +107,8 @@ module.exports = async function testRichRoundtrip(evalJS, sleep) {
   await evalJS(`document.querySelector('[data-editor-mode="wysiwyg"]')?.click()`);
   await waitFor(`document.querySelector('.rich-editor-prosemirror h1')?.textContent === 'Original title'`);
   assert.equal(await evalJS(`document.querySelector('.rich-editor-prosemirror img').parentElement.textContent`), 'Before  after.');
+  assert.equal(await evalJS(`[...document.querySelectorAll('.rich-editor-prosemirror p')].find(p => p.textContent.includes('printf')).textContent`),
+    '输入 printf("a  b") 与 <kbd>Ctrl</kbd>');
   assert.equal(await evalJS(`(() => {
     const image = document.querySelector('.rich-editor-prosemirror img[alt="Reference picture"]');
     return image.getAttribute('data-orig-src') || image.getAttribute('src');
@@ -105,6 +133,18 @@ module.exports = async function testRichRoundtrip(evalJS, sleep) {
     const code = document.querySelector('.rich-editor-prosemirror code.language-ts');
     code.textContent = code.textContent.replace('count = 2', 'count = 3');
     code.dispatchEvent(new Event('input', { bubbles: true }));
+    const inline = [...document.querySelectorAll('.rich-editor-prosemirror p code')].find(el => el.textContent.includes('printf'));
+    inline.textContent = 'printf("a   b")';
+    inline.dispatchEvent(new Event('input', { bubbles: true }));
+    const padded = [...document.querySelectorAll('.rich-editor-prosemirror p code')].find(el => el.textContent === 'b   c');
+    padded.textContent = 'b\`\`  c';
+    padded.dispatchEvent(new Event('input', { bubbles: true }));
+    const entity = document.querySelector('.rich-editor-prosemirror [data-markdown-entity="&copy;"]');
+    entity.textContent = '(c)';
+    entity.dispatchEvent(new Event('input', { bubbles: true }));
+    const empty = document.querySelector('.rich-editor-prosemirror code.language-js');
+    empty.textContent = 'const s = "A  B";';
+    empty.dispatchEvent(new Event('input', { bubbles: true }));
     const link = document.querySelector('.rich-editor-prosemirror a[href="./guide.md"]');
     link.textContent = 'Open';
     link.dispatchEvent(new Event('input', { bubbles: true }));
@@ -119,11 +159,15 @@ module.exports = async function testRichRoundtrip(evalJS, sleep) {
   const finalSource = headingEdit
     .replace('y &= 2', 'y &= 3')
     .replace('count = 2', 'count = 3')
+    .replace('printf("a  b")', 'printf("a   b")')
+    .replace('`` b   c ``', '``` b``  c ```')
+    .replace('Copy &copy;', 'Copy (c)')
+    .replace('```js\n```', '```js\nconst s = "A  B";\n```')
     .replace('[Read][guide]', '[Open][guide]')
     .replace('4) [x] Numbered and done', '4) [ ] Numbered and done')
     .replace('- [ ] Pending', '- [x] Pending');
   assert.equal(await evalJS(`document.querySelector('.editor-textarea').value`), finalSource);
-  console.log('PASS Visual editing preserves references, fence metadata, footnotes, formulas, escapes, HTML and inline images');
+  console.log('PASS Visual editing preserves code whitespace, empty fences, entities, references, footnotes, formulas, escapes, HTML and images');
 
   await testDelayedImageInsertion(evalJS, waitFor);
 };

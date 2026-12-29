@@ -34,7 +34,7 @@ contextBridge.exposeInMainWorld('folioAPI', {
   watchFolder: (folderPath, options) => ipcRenderer.invoke('watch:folder', folderPath, options),
 
   // Exports
-  exportPdf: (html, defaultName) => ipcRenderer.invoke('export:pdf', { html, defaultName }),
+  exportPdf: (html, defaultName, slides = false) => ipcRenderer.invoke('export:pdf', { html, defaultName, slides }),
   exportHtml: (html, defaultName) => ipcRenderer.invoke('export:html', { html, defaultName }),
   exportPng: (html, defaultName) => ipcRenderer.invoke('export:png', { html, defaultName }),
 

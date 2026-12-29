@@ -27,13 +27,17 @@ function installFileFixture(dir) {
     exportPng: captureExport('png'),
     statPath: async () => ({ ok: true, isFile: true }),
     readFile: async (p) => {
-      const content = await fs.readFile(p, 'utf8');
+      const raw = await fs.readFile(p, 'utf8');
+      const content = raw.replace(/^\ufeff/, '').replace(/\r\n/g, '\n');
       if (fixture.holdRead === p) {
         fixture.holdRead = null;
         await new Promise((resolve) => { fixture.finishRead = resolve; });
         fixture.finishRead = null;
       }
-      return { ...fileInfo(p), content, encoding: 'utf-8' };
+      return {
+        ...fileInfo(p), content, encoding: 'utf-8',
+        hasBom: raw.startsWith('\ufeff'), lineEnding: raw.includes('\r\n') ? '\r\n' : '\n',
+      };
     },
     writeFile: async (p, content, options) => {
       if (fixture.recoveryAttempts) {
@@ -53,7 +57,8 @@ function installFileFixture(dir) {
         fixture.holdWrite = false;
         fixture.finishWrite = null;
       }
-      await fs.writeFile(p + '.tmp', content, 'utf8');
+      const bytes = (options.hasBom ? '\ufeff' : '') + content.replace(/\n/g, options.lineEnding || '\n');
+      await fs.writeFile(p + '.tmp', bytes, 'utf8');
       await fs.rename(p + '.tmp', p);
       fixture.writes++;
       if (fixture.holdAck) {
@@ -63,7 +68,10 @@ function installFileFixture(dir) {
       }
       return fileInfo(p);
     },
-    saveAsDialog: async () => fileInfo(path.join(dir, 'B.md')),
+    saveAsDialog: async (defaultName) => {
+      fixture.suggestedName = defaultName;
+      return fileInfo(path.join(dir, fixture.saveDraft ? defaultName : 'B.md'));
+    },
     openFileDialog: async () => [path.join(dir, 'B.md')],
     onRequestClose: (cb) => { fixture.close = cb; return () => {}; },
     confirmMissingFile: () => new Promise((resolve) => { fixture.confirmRecreate = resolve; }),
@@ -239,6 +247,68 @@ module.exports = async function testDocumentSaves(url, tmpDir) {
 
     await js("document.querySelector('.conflict-actions button').click()");
     await headingIs('Watcher update');
+
+    const notifyDisk = async (text, bom = false, eol = '\n') => {
+      fs.writeFileSync(b, (bom ? '\ufeff' : '') + text.replace(/\n/g, eol));
+      await js('saveFixture.fileChanged(' + JSON.stringify({
+        filePath: b, content: text, encoding: 'utf-8', lineEnding: eol, hasBom: bom,
+        mtimeMs: fs.statSync(b).mtimeMs,
+      }) + ')');
+    };
+    const expectConflict = () => until("Boolean(document.querySelector('.conflict-actions'))");
+    const expectClean = () => until("!document.title.includes('●') && !document.querySelector('.conflict-actions')");
+    const reload = () => js("document.querySelector('.conflict-actions button').click()");
+    await editHeading('Matches new disk');
+    await notifyDisk('# Older change\n');
+    await expectConflict();
+    await notifyDisk('# Matches new disk\n');
+    await expectClean();
+    await headingIs('Matches new disk');
+    console.log('PASS A disk update matching the live draft resolves any earlier conflict');
+
+    await editHeading('Local with external change');
+    await notifyDisk('# Stale snapshot\n');
+    await expectConflict();
+    // A later replacement need not have been delivered by the watcher yet.
+    fs.writeFileSync(b, '\ufeff# Newer snapshot\r\n');
+    await reload();
+    await headingIs('Newer snapshot');
+    await expectClean();
+    const savesBeforeReload = await js('saveFixture.writes');
+    await editHeading('Kept disk format', key('s'));
+    await until(`saveFixture.writes === ${savesBeforeReload + 1}`);
+    await expectClean();
+    assert.equal(fs.readFileSync(b, 'utf8'), '\ufeff# Kept disk format\r\n');
+
+    await editHeading('Pending during format change');
+    await notifyDisk('# Kept disk format\n');
+    await headingIs('Pending during format change');
+    await js(key('s'));
+    await until(`saveFixture.writes === ${savesBeforeReload + 2}`);
+    await expectClean();
+    assert.equal(fs.readFileSync(b, 'utf8'), '# Pending during format change\n');
+    console.log('PASS Reload reads the latest disk bytes and carries BOM and line endings through subsequent saves');
+
+    await editHeading('Pending while reloading');
+    await notifyDisk('# Delayed reload\n');
+    await expectConflict();
+    await js('saveFixture.holdRead = ' + JSON.stringify(b));
+    await reload();
+    await until("typeof saveFixture.finishRead === 'function'");
+    await editHeading('Typed after reload click', 'saveFixture.finishRead()');
+    await until('saveFixture.finishRead === null');
+    await expectConflict();
+    await headingIs('Typed after reload click');
+    fs.unlinkSync(b);
+    await reload();
+    await until("Array.from(document.querySelectorAll('.toast')).some(el => el.textContent.includes('ENOENT'))");
+    await headingIs('Typed after reload click');
+    await expectConflict();
+    await notifyDisk('# Watcher update\n');
+    await reload();
+    await headingIs('Watcher update');
+    await expectClean();
+    console.log('PASS Reload retains edits made while reading and keeps the draft if the file disappeared');
     for (const format of ['html', 'pdf', 'png']) {
       const text = 'Immediate export ' + format;
       await js("saveFixture.exported = null; document.querySelector('[data-action=export-menu]').click()");
@@ -268,6 +338,17 @@ module.exports = async function testDocumentSaves(url, tmpDir) {
     await headingIs('Local copy of B');
     assert.match(await js('document.title'), /● B\.md/);
     console.log('PASS A declined overwrite preserves both the recovered file and the unsaved draft');
+
+    await js("saveFixture.recoveryAttempts = null; document.querySelector('[data-action=save-draft]').click()");
+    await until("Array.from(document.querySelectorAll('.toast')).some(el => el.textContent.includes('different name'))");
+    assert.equal(fs.readFileSync(b, 'utf8'), '# Restored B\n');
+    await expectConflict();
+    await js("saveFixture.saveDraft = true; document.querySelector('[data-action=save-draft]').click()");
+    await until("document.title.includes('B.draft.md') && !document.title.includes('●')");
+    assert.equal(await js('saveFixture.suggestedName'), 'B.draft.md');
+    assert.equal(fs.readFileSync(b, 'utf8'), '# Restored B\n');
+    assert.equal(fs.readFileSync(path.join(dir, 'B.draft.md'), 'utf8'), '# Local copy of B\n');
+    console.log('PASS Save Draft As keeps the external original and creates a separate editable Markdown file');
 
     await win.loadURL(url + '/?lang=en&restore=1');
     await until("typeof saveFixture.finishRead === 'function'");

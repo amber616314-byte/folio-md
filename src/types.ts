@@ -1,7 +1,7 @@
 export type BuiltInThemeId = 'claude-light' | 'claude-dark' | 'sepia' | 'midnight';
 export type ThemeId = BuiltInThemeId | (string & {});
 export type FontStyle = 'editorial' | 'serif' | 'sans' | 'system' | 'custom';
-export type ViewMode = 'read' | 'split' | 'edit';
+export type ViewMode = 'read' | 'split' | 'edit' | 'slides';
 export type EditorMode = 'wysiwyg' | 'source';
 export type ContentWidth = 'narrow' | 'comfortable' | 'wide' | 'full';
 export type SidebarTab = 'files' | 'outline';
@@ -193,6 +193,7 @@ export interface SavedTabSession {
   scrollTop: number;
   scrollRatio: number;
   editorScrollTop?: number;
+  slideCursor?: number;
 }
 
 export interface ReadingSession {
@@ -229,6 +230,14 @@ export interface TocItem {
 export type FileEncoding = 'utf-8' | 'gb18030' | 'utf-16le' | 'utf-16be' | 'unknown';
 export type LineEnding = '\n' | '\r\n';
 
+export interface DiskVersion {
+  content: string;
+  mtimeMs?: number;
+  encoding?: FileEncoding;
+  lineEnding?: LineEnding;
+  hasBom?: boolean;
+}
+
 export interface DocTab {
   id: string;
   title: string;
@@ -242,9 +251,8 @@ export interface DocTab {
   hasBom?: boolean;
   encodingBannerDismissed?: boolean;
   isWelcome?: boolean;
-  externalConflict?: string | null;
-  externalConflictMtimeMs?: number | null;
-  externalConflictEncoding?: FileEncoding | null;
+  slides?: boolean;
+  externalConflict?: DiskVersion | null;
 }
 
 export interface RecentFile {
@@ -295,9 +303,13 @@ export interface FolioAPI {
       expectedMtimeMs?: number;
       expectedSavedContent?: string;
       expectedEncoding?: FileEncoding;
+      expectedLineEnding?: LineEnding;
+      expectedHasBom?: boolean;
       expectedExists?: boolean;
       confirmedDiskContent?: string;
       confirmedDiskEncoding?: FileEncoding;
+      confirmedDiskLineEnding?: LineEnding;
+      confirmedDiskHasBom?: boolean;
       force?: boolean;
     }
   ) => Promise<{
@@ -312,6 +324,7 @@ export interface FolioAPI {
     diskLineEnding?: LineEnding;
     diskHasBom?: boolean;
     diskMtimeMs?: number;
+    recoveryPath?: string;
     error?: string;
   }>;
   saveAsDialog: (defaultName: string) => Promise<{
@@ -386,9 +399,11 @@ export interface FolioAPI {
   watchFile: (filePath: string | null) => Promise<boolean>;
   watchFolder: (folderPath: string | null, options?: { isLargeWorkspace?: boolean }) => Promise<boolean>;
 
+  setPresentationFullscreen?: (active: boolean) => Promise<void>;
   exportPdf: (
     html: string,
-    defaultName: string
+    defaultName: string,
+    slides?: boolean
   ) => Promise<{ ok: boolean; canceled?: boolean; filePath?: string; error?: string }>;
   exportHtml: (
     html: string,

@@ -85,6 +85,7 @@ fn decode(bytes: &[u8]) -> (Cow<'_, str>, &'static str, bool) {
 }
 
 struct Snapshot {
+    bytes: Vec<u8>,
     content: String,
     encoding: &'static str,
     line_ending: &'static str,
@@ -103,6 +104,7 @@ impl Snapshot {
         let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
         Ok(Self {
             content: text.replace("\r\n", "\n"),
+            bytes,
             encoding,
             line_ending,
             has_bom,
@@ -125,21 +127,33 @@ impl Snapshot {
         result
     }
 
+    fn format_changed(&self, eol: &Value, bom: &Value) -> bool {
+        (self.content.contains('\n') && eol.as_str().is_some_and(|s| s != self.line_ending))
+            || bom.as_bool().is_some_and(|b| b != self.has_bom)
+    }
+
+    fn encoding_changed(&self, options: &Value) -> bool {
+        self.encoding != "utf-8"
+            && options["expectedEncoding"]
+                .as_str()
+                .is_some_and(|s| s != self.encoding)
+    }
+
     fn check(&self, content: &str, options: &Value) -> Option<Value> {
         if options["force"] == true {
             if let Some(confirmed) = options["confirmedDiskContent"].as_str() {
                 let changed = confirmed.replace("\r\n", "\n") != self.content
                     || options["confirmedDiskEncoding"]
                         .as_str()
-                        .is_some_and(|s| s != self.encoding);
+                        .is_some_and(|s| s != self.encoding)
+                    || self.format_changed(
+                        &options["confirmedDiskLineEnding"],
+                        &options["confirmedDiskHasBom"],
+                    );
                 return changed.then(|| self.conflict(false));
             }
         }
-        if self.encoding != "utf-8"
-            && options["expectedEncoding"]
-                .as_str()
-                .is_some_and(|s| s != self.encoding)
-        {
+        if self.encoding_changed(options) {
             return Some(self.conflict(true));
         }
         let changed = match options["expectedSavedContent"].as_str() {
@@ -148,7 +162,9 @@ impl Snapshot {
                 .as_f64()
                 .is_some_and(|t| t != self.mtime_ms),
         };
-        (changed && content != self.content).then(|| self.conflict(false))
+        let format_changed =
+            self.format_changed(&options["expectedLineEnding"], &options["expectedHasBom"]);
+        (format_changed || (changed && content != self.content)).then(|| self.conflict(false))
     }
 }
 
@@ -165,10 +181,14 @@ pub fn read_file(file_path: &str) -> Value {
         .unwrap_or_else(failure)
 }
 
-fn publish(target: &Path, data: &[u8], create_only: bool) -> io::Result<File> {
+fn stage(target: &Path, data: &[u8]) -> io::Result<NamedTempFile> {
     let mut tmp = NamedTempFile::new_in(target.parent().unwrap_or_else(|| Path::new(".")))?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+fn publish(target: &Path, tmp: NamedTempFile, create_only: bool) -> io::Result<File> {
     if create_only {
         tmp.persist_noclobber(target)
     } else {
@@ -178,42 +198,112 @@ fn publish(target: &Path, data: &[u8], create_only: bool) -> io::Result<File> {
 }
 
 pub(crate) fn atomic_write(target: &Path, data: &[u8]) -> io::Result<()> {
-    publish(target, data, false).map(drop)
+    publish(target, stage(target, data)?, false).map(drop)
+}
+
+// Hold the original inode through the final check and replacement. Volumes
+// without hard links still get the byte check and same-directory atomic rename.
+fn recovery_link(path: &Path) -> io::Result<Option<NamedTempFile<()>>> {
+    let link = tempfile::Builder::new()
+        .prefix("Folio-Recovered-")
+        .suffix(&format!(".{}", extension(path)))
+        .make_in(path.parent().unwrap_or_else(|| Path::new(".")), |name| {
+            fs::hard_link(path, name)
+        });
+    match link {
+        Ok(link) => Ok(Some(link)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::Unsupported
+                    | ErrorKind::PermissionDenied
+                    | ErrorKind::InvalidInput
+                    | ErrorKind::CrossesDevices
+                    | ErrorKind::TooManyLinks
+            ) || (cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 50))) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn commit_document(
+    path: &Path,
+    tmp: NamedTempFile,
+    expected: Option<Snapshot>,
+    options: &Value,
+) -> io::Result<Value> {
+    let mut recovery = None;
+    if let Some(disk) = &expected {
+        recovery = recovery_link(path)?;
+        let changed = fs::read(path)? != disk.bytes;
+        let meta = fs::metadata(path)?;
+        if changed || meta.len() != disk.size || modified_ms(&meta)? != disk.mtime_ms {
+            let latest = Snapshot::read(path)?;
+            return Ok(
+                latest.conflict(options["force"] != true && latest.encoding_changed(options))
+            );
+        }
+    }
+
+    let file = match publish(path, tmp, expected.is_none()) {
+        Err(e) if expected.is_none() && e.kind() == ErrorKind::AlreadyExists => {
+            return Ok(Snapshot::read(path)?.conflict(false));
+        }
+        other => other?,
+    };
+    let mut result = json!({ "ok": true, "filePath": path });
+    if let (Some(mut link), Some(disk)) = (recovery, expected) {
+        // Retain any in-place edit that landed after validation, or an unreadable copy.
+        if !fs::read(link.path()).is_ok_and(|bytes| bytes == disk.bytes) {
+            link.disable_cleanup(true);
+            result["recoveryPath"] = json!(link.path());
+        }
+    }
+    result["mtimeMs"] = json!(modified_ms(&file.metadata()?)?);
+    Ok(result)
 }
 
 pub fn write_file(file_path: &str, content: &str, options: &Value) -> Value {
-    document_path(file_path).and_then(|path| {
-        let normalized = content.replace("\r\n", "\n");
-        let create_only = options["expectedExists"] == false;
-        if !create_only && (options["expectedExists"] == true || path.exists()) {
-            match Snapshot::read(path) {
-                Ok(disk) => {
-                    if let Some(problem) = disk.check(&normalized, options) {
-                        return Ok(problem);
+    document_path(file_path)
+        .and_then(|path| {
+            let normalized = content.replace("\r\n", "\n");
+            let expected = if options["expectedExists"] == false {
+                None
+            } else {
+                match Snapshot::read(path) {
+                    Ok(disk) => {
+                        if let Some(problem) = disk.check(&normalized, options) {
+                            return Ok(problem);
+                        }
+                        Some(disk)
                     }
+                    Err(e)
+                        if e.kind() == ErrorKind::NotFound && options["expectedExists"] != true =>
+                    {
+                        None
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    return Ok(json!({ "ok": false, "missingOnDisk": true }));
-                }
-                Err(e) => return Err(e),
+            };
+            let mut output = if options["lineEnding"] == "\r\n" {
+                normalized.replace('\n', "\r\n")
+            } else {
+                normalized
+            };
+            if options["hasBom"] == true {
+                output.insert(0, '\u{feff}');
             }
-        }
-        let mut output = if options["lineEnding"] == "\r\n" {
-            normalized.replace('\n', "\r\n")
-        } else {
-            normalized
-        };
-        if options["hasBom"] == true {
-            output.insert(0, '\u{feff}');
-        }
-        let file = match publish(path, output.as_bytes(), create_only) {
-            Err(e) if create_only && e.kind() == ErrorKind::AlreadyExists => {
-                return Ok(Snapshot::read(path)?.conflict(false));
+            commit_document(path, stage(path, output.as_bytes())?, expected, options)
+        })
+        .unwrap_or_else(|e| {
+            if e.kind() == ErrorKind::NotFound && options["expectedExists"] == true {
+                json!({ "ok": false, "missingOnDisk": true })
+            } else {
+                failure(e)
             }
-            other => other?,
-        };
-        Ok(json!({ "ok": true, "filePath": file_path, "mtimeMs": modified_ms(&file.metadata()?)? }))
-    }).unwrap_or_else(failure)
+        })
 }
 
 pub fn create_file_in_folder(
@@ -234,7 +324,8 @@ pub fn create_file_in_folder(
     let content = initial_content
         .map(str::to_owned)
         .unwrap_or_else(|| format!("# {}\n\n", &name[..name.len() - 3]));
-    publish(&path, content.as_bytes(), true)
+    stage(&path, content.as_bytes())
+        .and_then(|tmp| publish(&path, tmp, true))
         .map(|_| json!({ "ok": true, "filePath": path, "name": name, "content": content }))
         .unwrap_or_else(failure)
 }
@@ -605,6 +696,69 @@ mod tests {
         assert_eq!(write_file(name, "draft", &create)["ok"], true);
         assert_eq!(fs::read_to_string(&path).unwrap(), "draft");
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn format_only_changes_require_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("note.md");
+        let name = path.to_str().unwrap();
+        fs::write(&path, "\u{feff}original\r\n").unwrap();
+        let expected = json!({ "expectedSavedContent": "original\n", "expectedHasBom": false });
+        let changed = write_file(name, "draft", &expected);
+        assert_eq!(changed["conflict"], true);
+        assert_eq!(changed["diskHasBom"], true);
+        assert_eq!(changed["diskLineEnding"], "\r\n");
+        let mut overwrite = json!({
+            "force": true, "confirmedDiskContent": "original\n", "confirmedDiskLineEnding": "\n"
+        });
+        assert_eq!(write_file(name, "draft", &overwrite)["conflict"], true);
+        overwrite["confirmedDiskLineEnding"] = json!("\r\n");
+        overwrite["confirmedDiskHasBom"] = json!(false);
+        assert_eq!(write_file(name, "draft", &overwrite)["conflict"], true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}original\r\n");
+    }
+
+    #[test]
+    fn staged_saves_do_not_replace_later_external_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("note.md");
+        let confirmed = json!({ "force": true, "confirmedDiskContent": "original" });
+        for options in [Value::Null, confirmed] {
+            fs::write(&path, "original").unwrap();
+            let disk = Snapshot::read(&path).unwrap();
+            assert!(disk.check("draft", &options).is_none());
+            let draft = stage(&path, b"draft").unwrap();
+            fs::write(&path, "external").unwrap();
+            let result = commit_document(&path, draft, Some(disk), &options).unwrap();
+            assert_eq!(result["conflict"], true);
+            assert_eq!(result["diskContent"], "external");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        }
+
+        let disk = Snapshot::read(&path).unwrap();
+        let draft = stage(&path, b"draft").unwrap();
+        atomic_write(&path, "\u{feff}external\r\n".as_bytes()).unwrap();
+        let conflict = commit_document(&path, draft, Some(disk), &Value::Null).unwrap();
+        assert_eq!(conflict["conflict"], true);
+        assert_eq!(conflict["diskHasBom"], true);
+        assert_eq!(conflict["diskLineEnding"], "\r\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}external\r\n");
+
+        let disk = Snapshot::read(&path).unwrap();
+        let draft = stage(&path, b"draft").unwrap();
+        fs::remove_file(&path).unwrap();
+        let missing = commit_document(&path, draft, Some(disk), &Value::Null).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+        assert!(!path.exists());
+
+        let draft = stage(&path, b"draft").unwrap();
+        fs::write(&path, "appeared").unwrap();
+        let conflict = commit_document(&path, draft, None, &Value::Null).unwrap();
+        assert_eq!(conflict["conflict"], true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "appeared");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[test]

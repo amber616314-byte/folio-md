@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import {
   Bold,
   CheckSquare,
@@ -42,7 +42,9 @@ export function clearSourceEditorTabState(tabId: string): void {
   sourceHistoryCache.delete(tabId);
 }
 
-interface EditorPaneProps {
+export interface EditorPaneProps {
+  selectionRequest?: { start: number; end: number; focus?: boolean };
+  onCursorChange?: (cursor: number) => void;
   language: Language;
   tabId: string;
   value: string;
@@ -111,6 +113,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   findQuery = '',
   findIndex = 0,
   scrollToLineRequest = null,
+  selectionRequest,
+  onCursorChange,
   onFindMatchCount,
   onChangeEditorMode,
   onChange,
@@ -121,6 +125,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onClearDragOverlay,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const pendingSelection = useRef<SourceSnapshot | null>(null);
   const suppressScrollSyncUntilRef = useRef<number>(0);
   const lastHandledScrollTokenRef = useRef<number>(0);
   const msg = getMessages(language);
@@ -167,7 +172,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       entry.index = nextStack.length - 1;
     }
     entry.lastPushAt = now;
+    pendingSelection.current = forceBoundary ? { text: nextText, start: selStart, end: selEnd } : null;
     onChange(nextText);
+    onCursorChange?.(selStart);
   };
 
   const applyUndoRedo = (direction: -1 | 1): boolean => {
@@ -177,21 +184,37 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     entry.index = nextIdx;
     entry.lastPushAt = 0;
     const snap = entry.stack[nextIdx];
+    pendingSelection.current = snap;
     onChange(snap.text);
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(snap.start, snap.end);
-      }
-    });
+    onCursorChange?.(snap.start);
     return true;
   };
+
+  // Restore the selection with the corresponding controlled value, before any
+  // later outline or slide jump. A delayed animation frame can steal the caret.
+  useLayoutEffect(() => {
+    const snap = pendingSelection.current;
+    if (!snap) return;
+    pendingSelection.current = null;
+    if (snap.text !== normalizedValue) return;
+    textareaRef.current?.focus({ preventScroll: true });
+    textareaRef.current?.setSelectionRange(snap.start, snap.end);
+  });
 
   useEffect(() => {
     getOrInitHistory(normalizedValue);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabId, normalizedValue]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || !onCursorChange) return;
+    const track = () => {
+      if (document.activeElement === el) onCursorChange(el.selectionStart);
+    };
+    el.addEventListener('selectionchange', track);
+    return () => el.removeEventListener('selectionchange', track);
+  }, [onCursorChange]);
 
   // In pure Source Edit mode (solo=true), provide full Ctrl+F match count & jump-to-selection
   const findMatches = useMemo(() => {
@@ -220,6 +243,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const idx = Math.max(0, Math.min(findIndex, findMatches.length - 1));
     const hit = findMatches[idx];
     el.setSelectionRange(hit.start, hit.end);
+    onCursorChange?.(hit.start);
 
     // Scroll matched line roughly to vertical center without stealing focus from FindBar
     const lineNum = normalizedValue.slice(0, hit.start).split('\n').length - 1;
@@ -239,11 +263,6 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const selStart = start + before.length;
     const selEnd = selStart + selected.length;
     commitChange(next, selStart, selEnd, true);
-
-    requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(selStart, selEnd);
-    });
   };
 
   const prefixLine = (prefix: string) => {
@@ -255,10 +274,6 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const next = current.slice(0, lineStart) + prefix + current.slice(lineStart);
     const nextPos = start + prefix.length;
     commitChange(next, nextPos, nextPos, true);
-    requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(nextPos, nextPos);
-    });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -270,9 +285,6 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       const end = el.selectionEnd;
       const next = current.slice(0, start) + '  ' + current.slice(end);
       commitChange(next, start + 2, start + 2, true);
-      requestAnimationFrame(() => {
-        el.setSelectionRange(start + 2, start + 2);
-      });
     } else if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const k = e.key.toLowerCase();
       if (k === 'z' && !e.shiftKey) {
@@ -293,6 +305,18 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       }
     }
   };
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el || !selectionRequest) return;
+    const { start, end, focus } = selectionRequest;
+    if (focus) el.focus({ preventScroll: true });
+    el.setSelectionRange(start, end);
+    const y = measureTextareaOffsetTop(el, start);
+    if (y < el.scrollTop + 12 || y > el.scrollTop + el.clientHeight - 48) {
+      el.scrollTop = Math.max(0, y - 24);
+    }
+  }, [selectionRequest]);
 
   // Jump & scroll smoothly to an exact Markdown source line when clicking an outline heading
   useEffect(() => {
@@ -346,13 +370,6 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const next = current.slice(0, start) + snippet + current.slice(end);
     const nextPos = start + snippet.length;
     commitChange(next, nextPos, nextPos, true, current);
-    requestAnimationFrame(() => {
-      const ta = textareaRef.current;
-      if (ta) {
-        ta.focus();
-        ta.setSelectionRange(nextPos, nextPos);
-      }
-    });
   };
 
   const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {

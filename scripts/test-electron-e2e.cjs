@@ -2491,6 +2491,7 @@ async function runTests() {
     await require('./test-rich-roundtrip.cjs')(evalJS, sleep);
     await require('./test-preview-cases.cjs')({ win, tmpDir, inlineLocalImagesInHtml });
     await require('./test-document-saves.cjs')(url, tmpDir);
+    await require('./test-slides.cjs')(url, tmpDir);
     await require('./test-fonts.cjs')();
     console.log('\nALL REGRESSION TESTS PASSED!');
   } finally {

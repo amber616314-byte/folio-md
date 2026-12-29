@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { EditorContent, Extension, Node as EditorNode, getHTMLFromFragment, useEditor } from '@tiptap/react';
+import { EditorContent, Extension, Mark, Node as EditorNode, useEditor } from '@tiptap/react';
 import { DOMParser as ProseMirrorDOMParser } from '@tiptap/pm/model';
 import { EditorState, Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view';
@@ -44,10 +44,10 @@ import {
 import { registerTabCacheClear, setActiveRichEditorFlusher } from '../lib/editorCacheBridge';
 import { SAFE_URI_REGEXP } from '../lib/markdown';
 import {
-  editorHtmlToMarkdown,
+  editorDocToMarkdown,
   markdownToEditorHtml,
-  splitYamlFrontmatter,
 } from '../lib/wysiwygMarkdown';
+import { splitYamlFrontmatter } from '../lib/frontmatter';
 import type { EditorMode, Language } from '../types';
 
 interface FindState {
@@ -202,6 +202,15 @@ function markdownSourceNode(inline: boolean) {
 const MarkdownSourceBlock = markdownSourceNode(false);
 const MarkdownSourceInline = markdownSourceNode(true);
 
+const MarkdownEntity = Mark.create({
+  name: 'markdownEntity',
+  priority: 10,
+  inclusive: false,
+  addAttributes: () => ({ 'data-markdown-entity': { default: null } }),
+  parseHTML: () => [{ tag: 'span[data-markdown-entity]' }],
+  renderHTML: ({ HTMLAttributes }) => ['span', HTMLAttributes, 0],
+});
+
 const FolioImage = Image.extend({
   addAttributes() {
     return {
@@ -255,6 +264,12 @@ const MarkdownAttributes = Extension.create({
         parseHTML: (element) => element.getAttribute('data-markdown-break') === 'soft',
         renderHTML: (attrs) => attrs.soft ? { 'data-markdown-break': 'soft' } : {},
       },
+    },
+  }, {
+    types: ['code'],
+    attributes: {
+      'data-markdown-delimiter': { default: null },
+      'data-markdown-padded': { default: null },
     },
   }, {
     types: ['codeBlock'],
@@ -385,7 +400,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
       view.focus();
     } else {
       const next = state.apply(tr);
-      const markdown = frontmatter + editorHtmlToMarkdown(getHTMLFromFragment(next.doc.content, next.schema));
+      const markdown = frontmatter + editorDocToMarkdown(next.doc);
       tabEditorStateCache.set(owner, { state: next, markdown, frontmatter });
       onChangeRef.current(owner, markdown);
     }
@@ -422,6 +437,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
       }),
       MarkdownSourceBlock,
       MarkdownSourceInline,
+      MarkdownEntity,
       FolioOrderedList,
       FolioBulletList,
       MarkdownAttributes,
@@ -431,6 +447,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
       findExtensionRef.current,
     ],
     content: initialContent.html,
+    parseOptions: { preserveWhitespace: true },
     editorProps: {
       attributes: {
         class: 'md-body rich-editor-prosemirror',
@@ -474,7 +491,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
         syncTimerRef.current = null;
         if (ed.isDestroyed) return;
         hasPendingSyncRef.current = false;
-        const bodyMd = editorHtmlToMarkdown(ed.getHTML());
+        const bodyMd = editorDocToMarkdown(ed.state.doc);
         const nextMd = frontmatterRef.current ? `${frontmatterRef.current}${bodyMd}` : bodyMd;
         tabEditorStateCache.set(lastTabIdRef.current, {
           state: ed.state,
@@ -496,7 +513,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
     }
     if (!editor || editor.isDestroyed || !hasPendingSyncRef.current) return;
     hasPendingSyncRef.current = false;
-    const bodyMd = editorHtmlToMarkdown(editor.getHTML());
+    const bodyMd = editorDocToMarkdown(editor.state.doc);
     const nextMd = frontmatterRef.current ? `${frontmatterRef.current}${bodyMd}` : bodyMd;
     tabEditorStateCache.set(lastTabIdRef.current, {
       state: editor.state,
@@ -611,7 +628,7 @@ export const RichEditorPane: React.FC<RichEditorPaneProps> = ({
     const html = markdownToEditorHtml(body, dirPath);
     const dom = document.createElement('div');
     dom.innerHTML = html;
-    const newDoc = ProseMirrorDOMParser.fromSchema(editor.schema).parse(dom);
+    const newDoc = ProseMirrorDOMParser.fromSchema(editor.schema).parse(dom, editor.options.parseOptions);
     const freshState = EditorState.create({
       doc: newDoc,
       plugins: editor.state.plugins,

@@ -224,7 +224,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   return (
     <header className={`topbar ${isScrolled && showSingleDocTitle ? 'scrolled' : ''}`}>
       <div className="topbar-left">
-        {sidebarHidden && (
+        {sidebarHidden && settings.viewMode !== 'slides' && (
           <button
             type="button"
             className="icon-btn no-drag"
@@ -281,6 +281,15 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           >
             {msg.modes.edit}
           </button>
+          <button
+            type="button"
+            data-view-mode="slides"
+            className={`mode-pill-btn ${settings.viewMode === 'slides' ? 'active' : ''}`}
+            onClick={() => setMode('slides')}
+            title={msg.modes.slidesTitle}
+          >
+            {msg.modes.slides}
+          </button>
         </div>
       </div>
 
@@ -292,6 +301,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             className="icon-btn primary"
             onClick={onSave}
             title={msg.topbar.saveCurrentTitle}
+            aria-label={msg.common.save}
           >
             <Save size={13.5} strokeWidth={1.8} />
             <span>{msg.common.save}</span>
@@ -331,7 +341,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                 }}
               >
                 <FileDown size={14.5} strokeWidth={1.65} />
-                <span>{msg.topbar.exportPdf}</span>
+                <span>{settings.viewMode === 'slides' ? msg.modes.slides + ' · PDF' : msg.topbar.exportPdf}</span>
                 <span className="menu-item-hint">.pdf</span>
               </button>
               <button
@@ -701,7 +711,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           )}
         </button>
 
-          {!settings.focusMode && settings.viewMode !== 'edit' && (
+          {!settings.focusMode && settings.viewMode !== 'edit' && settings.viewMode !== 'slides' && (
             <button
               type="button"
               data-action="toggle-outline"

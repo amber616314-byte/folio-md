@@ -9,6 +9,7 @@ import { subscribe } from './events';
 import { exportFile } from './export';
 
 const current = getCurrentWindow();
+let enteredFullscreen = false;
 const chinese = () => document.documentElement.lang === 'zh-CN';
 const messages = () => getMessages(chinese() ? 'zh-CN' : 'en');
 const filters = [
@@ -137,6 +138,15 @@ export const folioApi: FolioAPI = {
   setThemeOverlay: (color) => current.setTheme(parseInt(color.slice(1, 3), 16) < 128 ? 'dark' : 'light'),
   checkForUpdate,
   exportHtml: (html, name) => exportFile('html', html, name),
-  exportPdf: (html, name) => exportFile('pdf', html, name),
+  async setPresentationFullscreen(active) {
+    if (active) {
+      enteredFullscreen = !await current.isFullscreen();
+      if (enteredFullscreen) await current.setFullscreen(true);
+    } else if (enteredFullscreen) {
+      await current.setFullscreen(false);
+      enteredFullscreen = false;
+    }
+  },
+  exportPdf: (html, name, slides) => exportFile('pdf', html, name, slides),
   exportPng: (html, name) => exportFile('png', html, name),
 };

@@ -8,9 +8,9 @@ https://github.com/user-attachments/assets/562fb90f-17a2-400f-8406-01e130229f8c
 
 > Quiet reading, focused writing.
 
-**Folio** is a local-first Markdown reader and editor for Windows and macOS. Read, edit, and preview local files offline without an account. Checking for updates and loading remote content require a network connection.
+**Folio** is a local-first Markdown app for Windows and macOS. Read, edit, and present local files offline without an account. Checking for updates and loading remote content require a network connection.
 
-[**Download the latest release**](https://github.com/amber616314-byte/folio-md/releases/latest) · [Choose a package](#download-and-install) · [v1.5.1 release notes](./docs/releases/v1.5.1.md)
+[**Download the latest release**](https://github.com/amber616314-byte/folio-md/releases/latest) · [Choose a package](#download-and-install) · [v1.6.1 release notes](./docs/releases/v1.6.1.md)
 
 <p align="center">
   <img src="./docs/screenshots/en/hero-light.png" alt="Folio Editorial Reading Mode" width="100%" />
@@ -40,6 +40,18 @@ These screenshots predate v1.4.0. The gear in the upper-right corner now opens S
 - **Tables** can expand up to `1340px` at the *Normal* reading width. Folio checks for horizontal overflow and cells taller than three lines. Tables expand automatically only when every table in the document needs the extra room and the window has space. Hover over a table to adjust its width individually.
 - **Offline rendering** includes syntax highlighting, KaTeX math, zoomable Mermaid diagrams, GitHub callouts, footnotes, and local images. Folio bundles Source Serif 4, Figtree, and JetBrains Mono.
 
+### Present a Markdown document
+
+Select **Slides** at the top. On the unedited welcome page, Folio opens a four-slide example. On your own documents, entering Slides affects only the active tab and leaves your Markdown intact.
+
+![Folio with slide thumbnails, Markdown source and a live 16:9 preview](./docs/screenshots/en/slides.png)
+
+- **Automatic pagination** starts a slide at each top-level H1 or H2. Folio measures the layout and continues long sections between paragraphs or list items. This affects the presentation and its PDF only. Your Markdown stays unchanged. Select a thumbnail to jump to the corresponding source text.
+- **Manual breaks** use `---` on its own line. When present, these boundaries take priority. Headings stay together if they fit and oversized slides can continue onto extra pages. Separators in YAML frontmatter, code, math and quotes stay inside their blocks.
+- **Design** with Light, Dark, Business or Academic. Leave the layout on Auto or pick Cover, Body, Columns or Image and text. Use `<!-- folio:column -->` on its own line to start the second column. Folio saves explicit theme and layout choices as HTML comments in your `.md` file.
+- **Present** starts from the current slide. Press `F5` to start at the beginning. Use arrows, Space or Page Up / Page Down to navigate and `Esc` to return to editing.
+- **Export PDF** produces one 16:9 landscape page per slide. Local images, tables, highlighted code, KaTeX and Mermaid are supported. Folio reduces the font size to fit and flags slides that still overflow or contain missing images or broken diagrams. Resolve these warnings before exporting. Save remote images locally. Switch to Read for a regular document PDF.
+
 ### Settings
 
 Click the **gear** in the upper-right corner or press `Ctrl+,`.
@@ -49,6 +61,8 @@ Click the **gear** in the upper-right corner or press `Ctrl+,`.
 - **Appearance** includes four starter themes. Import a `.folio-theme` JSON file or `.folio-theme.zip` bundle, or drop it into the window. To customize colors, textures, animations, or local image and video backgrounds, see the [theme package specification](./docs/THEME-SPEC.md) and [JSON Schema](./docs/folio-theme.schema.json).
 
 ### Workspace and export
+
+- If another app changes a file while you edit, choose **Save Draft As…** to keep both copies. Session restore also remembers the slide position for saved documents.
 
 - Drop a document or folder into Folio to open it. Folio watches the active document for changes on disk. On startup it restores up to 15 saved tabs and their reading positions, skipping missing files.
 - Use the sidebar to browse files, jump to headings, or search Markdown and TXT files across a folder. Search supports UTF-8, GBK, and GB18030. Select a result to jump to the matching passage or source line.
@@ -84,9 +98,12 @@ On macOS, use `Command` for `Ctrl` and `Option` for `Alt`.
 | `Ctrl+O` / `Ctrl+Shift+O` | Open a file / folder |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+N` / `Ctrl+W` | New tab / Close active tab |
-| `Ctrl+E` | Cycle through Read, Split, and Edit |
+| `Ctrl+E` | Cycle through Read, Split, and Edit. Return to Read from Slides |
+| `Ctrl+Enter` | Insert a slide after the current one |
+| `F5` / `Shift+F5` | Present from the beginning / current slide |
+| `Home` / `End` / `Esc` | Jump to first / last slide or leave the show |
 | `Ctrl+Shift+F` | Toggle Focus Mode |
-| `Ctrl+\` | Toggle the sidebar |
+| `Ctrl+\` | Toggle the sidebar or the source pane in Slides |
 | `Ctrl+F` | Find in the document |
 | `Ctrl+Shift+P` | Open the Command Palette |
 | `Ctrl+K` | Open the Command Palette when focus is outside an editor or input |

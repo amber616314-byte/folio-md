@@ -66,10 +66,13 @@ export function getMermaidConfig(theme: ThemeId) {
 export async function renderMermaidSafe(
   renderId: string,
   code: string,
-  theme: ThemeId
+  theme: ThemeId,
+  svgLabels = false
 ): Promise<string> {
   const { default: mermaid } = await loadMermaid();
-  mermaid.initialize(getMermaidConfig(theme));
+  // HTML in SVG foreignObject is intentionally removed by the export sanitizer.
+  // Ask Mermaid for real SVG text so labels survive offline printing.
+  mermaid.initialize({ ...getMermaidConfig(theme), ...(svgLabels && { htmlLabels: false }) });
 
   const sandbox = document.createElement('div');
   sandbox.style.cssText =

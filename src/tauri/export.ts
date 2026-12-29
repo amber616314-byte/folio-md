@@ -53,13 +53,13 @@ async function embedResources(html: string) {
   return html.slice(0, headStart) + head.innerHTML + '</head><body>' + body.innerHTML + '</body></html>';
 }
 
-export async function exportFile(format: 'pdf' | 'html' | 'png', source: string, name: string) {
+export async function exportFile(format: 'pdf' | 'html' | 'png', source: string, name: string, slides = false) {
   const filePath = await save({
     defaultPath: name + '.' + format,
     filters: [{ name: format.toUpperCase(), extensions: [format] }],
   });
   if (!filePath) return { ok: false, canceled: true };
   const html = await embedResources(source);
-  const truncated = await invoke<boolean>('export_document', { filePath, html, format });
+  const truncated = await invoke<boolean>('export_document', { filePath, html, format, slides });
   return { ok: true, filePath, truncated };
 }
