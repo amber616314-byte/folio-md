@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { BrowserWindow } = require('electron');
+const { createDocumentWindow } = require('../electron/documentWindow.cjs');
 const { hardenExportHtmlForWindow } = require('../electron/exportSecurity.cjs');
 
 function install(filePath) {
@@ -54,7 +55,7 @@ module.exports = async function testSlides(url, tmpDir) {
   fs.writeFileSync(file, fixture);
   const preload = path.join(dir, 'preload.cjs');
   fs.writeFileSync(preload, '(' + install.toString() + ')(' + JSON.stringify(file) + ')');
-  const win = new BrowserWindow({
+  const win = createDocumentWindow({
     width: 1280, height: 800, show: false,
     webPreferences: { preload, partition: 'slide-tests', contextIsolation: false, sandbox: false, backgroundThrottling: false },
   });
@@ -151,8 +152,14 @@ module.exports = async function testSlides(url, tmpDir) {
 
     await thumb(4);
     await preview('.mermaid-canvas svg');
+    // Exercise a real, on-screen NSWindow for the macOS fullscreen transitions.
+    if (process.platform === 'darwin') win.show();
     await key('F5', { shiftKey: true });
     await until("document.fullscreenElement?.classList.contains('slide-show') || !!document.querySelector('.slide-show-warning')");
+    if (process.platform === 'darwin') {
+      assert.equal(win.isSimpleFullScreen(), true, 'The show must cover the current desktop');
+      assert.equal(await js("document.fullscreenElement === document.querySelector('.slide-show')"), true);
+    }
     await until("document.querySelector('.slide-show h2')?.textContent === 'Diagram'");
     await key('ArrowRight');
     await until("document.querySelector('.slide-show h2')?.textContent === 'Figure'");
@@ -161,6 +168,7 @@ module.exports = async function testSlides(url, tmpDir) {
     await key('Escape');
     await until("document.querySelector('.slide-show').hidden && !document.fullscreenElement");
     await active(1);
+    if (process.platform === 'darwin') assert.equal(win.isSimpleFullScreen(), false);
     // Exit immediately, without waiting for Chromium's fullscreen transition.
     await key('F5');
     await until("!document.querySelector('.slide-show').hidden");
@@ -174,6 +182,7 @@ module.exports = async function testSlides(url, tmpDir) {
       await new Promise(resolve => setTimeout(resolve, 25));
     }
     assert.equal(win.isFullScreen(), false);
+    if (process.platform === 'darwin') assert.equal(win.isSimpleFullScreen(), false);
     win.setContentSize(780, 540);
     await until("window.innerWidth <= 782"); // Fractional desktop scaling may round by a pixel.
     await until(`(() => {

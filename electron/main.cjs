@@ -6,6 +6,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const { checkForUpdate, downloadUpdateAsset } = require('./updates.cjs');
+const { createDocumentWindow } = require('./documentWindow.cjs');
 const { startFolderSearch, cancelFolderSearch } = require('./folderSearch.cjs');
 const { readFolderLevel, readInitialFolderTree } = require('./folderTree.cjs');
 const { isAllowedExportUrl, hardenExportHtmlForWindow } = require('./exportSecurity.cjs');
@@ -656,7 +657,7 @@ function createWindow() {
     },
   };
 
-  mainWindow = new BrowserWindow(windowOptions);
+  mainWindow = createDocumentWindow(windowOptions);
 
   if (isDev) {
     mainWindow.loadURL('http://localhost:5173');
